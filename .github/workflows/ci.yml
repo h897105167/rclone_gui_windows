@@ -85,6 +85,22 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --no-fail-fast
 
+      - name: 应用创建 S3 空文件夹（隔离夹具）
+        run: |
+          $reported = cargo test --locked -p rclone-gui --bin rclone-gui --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not build the RCGUI test executable.' }
+          $app = @($reported | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'rclone-gui' -and $_.profile.test -and $_.executable
+          })
+          if ($app.Count -ne 1) { throw 'Expected one RCGUI test executable.' }
+          foreach ($source in @('extra', 'upstream')) {
+            $coreDir = Join-Path $env:RUNNER_TEMP "rcgui-app-s3-$source"
+            ./scripts/fetch_core.ps1 -Source $source -Dest $coreDir
+            $core = Join-Path $coreDir 'rclone.exe'
+            python -I ./scripts/test-s3-empty-directories.py $core -- $app[0].executable --ignored --exact files_mkdir::tests::file_browser_creates_s3_empty_folder
+            if ($LASTEXITCODE -ne 0) { throw "RCGUI S3 fixture failed with $source." }
+          }
+
   cross-repo:
     name: 跨仓库集成（真插件 wasm）
     runs-on: ubuntu-latest
