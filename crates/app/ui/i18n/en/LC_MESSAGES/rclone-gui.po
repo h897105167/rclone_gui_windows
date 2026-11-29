@@ -1000,6 +1000,12 @@ msgstr "No matching type. Try another keyword; if the core is not connected yet,
 msgid "{} 个可选"
 msgstr "{} available"
 
+msgid "原生后端 {} · 插件预设 {}"
+msgstr "Native backends: {} · Plugin presets: {}"
+
+msgid "原生后端未读取 · 插件预设 {}"
+msgstr "Native backends: unavailable · Plugin presets: {}"
+
 msgid "浏览本地文件夹"
 msgstr "Browse for a local folder"
 

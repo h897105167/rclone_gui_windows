@@ -3138,29 +3138,29 @@ fn rebuilt_type_choices(
     (t.visible.clone(), kept.idx)
 }
 
+fn native_provider_names(providers: &Value) -> Option<impl Iterator<Item = &str> + '_> {
+    providers.get("providers")?.as_array().map(|providers| {
+        providers
+            .iter()
+            .filter_map(|p| p.get("Name").and_then(Value::as_str))
+    })
+}
+
+/// 在搜索或插件同名覆盖之前计数；候选数不代表当前内核的注册表大小。
+fn type_counts(providers: &Value, choices: &[TypeChoice]) -> (i32, i32) {
+    let native = native_provider_names(providers).map_or(-1, |names| names.count() as i32);
+    let presets = choices.iter().filter(|choice| choice.derived).count() as i32;
+    (native, presets)
+}
+
 /// 组装一张完整的类型清单：内核报的后端 + 启用插件声明的派生类型。
-///
-/// 清单里只放真实存在的东西：`providers` 为空（内核没连上、也没有上次成功的缓存）
-/// 就一项都不列，界面据此显示「连接内核后再选类型」。以前这里塞过一份内置类型表
-/// 和内置 `k-vault`，结果是界面上同时出现 `K-Vault` 与 `k-vault` 两项、还能选中
-/// 一个内核根本不认识的后端——用户明确要求类型只来自 rclone。
 fn build_type_choices(providers: &Value, derived: &[remote_types::Derived]) -> Vec<TypeChoice> {
     let mut out: Vec<TypeChoice> = Vec::new();
-    let names: Vec<String> = providers
-        .get("providers")
-        .and_then(|p| p.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|p| p.get("Name").and_then(|n| n.as_str()))
-                .map(|s| s.to_string())
-                .collect()
-        })
-        .unwrap_or_default();
-    for n in names {
+    for n in native_provider_names(providers).into_iter().flatten() {
         out.push(TypeChoice {
-            display: n.clone(),
-            id: n.clone(),
-            backend: n,
+            display: n.to_owned(),
+            id: n.to_owned(),
+            backend: n.to_owned(),
             derived: false,
         });
     }
@@ -3262,6 +3262,7 @@ pub(crate) async fn refresh_remote_types(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) 
     let stamp = ctx.providers.stamp(&ctx.rc);
     let providers = get_providers(ctx).await;
     let all = build_type_choices(&providers, &remote_types::collect(ctx));
+    let (native_count, preset_count) = type_counts(&providers, &all);
     let ctx = ctx.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
         let g = ui.global::<RemotesG>();
@@ -3282,6 +3283,8 @@ pub(crate) async fn refresh_remote_types(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) 
                 c.id == old.id && c.backend == old.backend && c.derived == old.derived
             })
         });
+        g.set_native_type_count(native_count);
+        g.set_plugin_preset_count(preset_count);
         push_type_selection(&ui, &types.visible, picked);
         if old.is_some() && picked.is_none() {
             g.set_provider_desc("".into());
@@ -8121,6 +8124,8 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 g.set_edit_params("".into());
                 g.set_type_idx(-1);
                 g.set_types(ModelRc::default());
+                g.set_native_type_count(-1);
+                g.set_plugin_preset_count(0);
                 g.set_edit_fields(ModelRc::default());
                 g.set_provider_desc("".into());
                 g.set_show_advanced(false);
@@ -8140,6 +8145,7 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 // 界面只拿显示名，真实 id 与落盘用的 backend 留在平行表里。
                 let derived = remote_types::collect(&ctx2);
                 let choices = build_type_choices(&providers, &derived);
+                let (native_count, preset_count) = type_counts(&providers, &choices);
                 // 一项都没有 = 内核没连上、也没有上次成功的缓存、还没有插件声明类型。
                 // 这时下拉留空、保存被拒，并说明怎么恢复；不塞任何编造的类型。
                 let empty = choices.is_empty();
@@ -8182,6 +8188,8 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                     *editor_ctx.type_choices.lock().unwrap() = table;
                     g.set_provider_desc(desc.into());
                     g.set_edit_fields(ModelRc::from(Rc::new(VecModel::from(fields))));
+                    g.set_native_type_count(native_count);
+                    g.set_plugin_preset_count(preset_count);
                     push_type_selection(&ui, &shown, pick);
                     if !seed.is_empty() {
                         ui.global::<RemotesG>()
@@ -13253,6 +13261,24 @@ mod tests {
             1,
             "插件声明的类型与内置类型同名，清单里只能出现一行"
         );
+    }
+
+    #[test]
+    fn counts_distinguish_native_registrations_and_plugin_presets() {
+        let providers = providers_of(&["webdav", "s3"]);
+        let presets = [tderived("k-vault", "K-Vault", "webdav")];
+        let options = build_type_choices(&providers, &presets);
+        assert_eq!(options.len(), 3);
+        assert_eq!(type_counts(&providers, &options), (2, 1));
+
+        let overlap = [tderived("webdav", "WebDAV preset", "webdav")];
+        let options = build_type_choices(&providers, &overlap);
+        assert_eq!(options.len(), 2);
+        assert_eq!(type_counts(&providers, &options), (2, 1));
+
+        let unavailable = json!({});
+        let options = build_type_choices(&unavailable, &presets);
+        assert_eq!(type_counts(&unavailable, &options), (-1, 1));
     }
 
     /// 只有插件、内核 provider 清单为空时，清单里只剩插件项，不补任何后端。

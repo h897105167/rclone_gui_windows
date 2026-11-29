@@ -506,6 +506,8 @@ export global RemotesG {
     // 声明的派生类型）。这里不再写死内置清单：写死会让插件类型永远不出现，
     // 也会让删掉的类型继续留在下拉里。内核未连上时保持空，界面显示离线提示。
     in-out property <[string]> types: [];
+    in-out property <int> native-type-count: -1;
+    in-out property <int> plugin-preset-count: 0;
     in-out property <int> type-idx: 0;
     /// 类型选择器的检索词。匹配类型名（中/英文都算），只影响显示，
     /// 真实类型 id 仍由内核按选中项决定。
@@ -3072,6 +3074,14 @@ component RemotesView inherits Rectangle {
                             color: ThemeG.text-dim;
                             vertical-alignment: center;
                         }
+                    }
+                    Text {
+                        text: DashboardG.running && RemotesG.native-type-count >= 0
+                            ? @tr("原生后端 {} · 插件预设 {}", RemotesG.native-type-count, RemotesG.plugin-preset-count)
+                            : @tr("原生后端未读取 · 插件预设 {}", RemotesG.plugin-preset-count);
+                        font-size: ThemeG.fs-small;
+                        color: ThemeG.text-dim;
+                        wrap: word-wrap;
                     }
                     // 类型为空只有两种原因：搜索词没命中，或者内核还没连上（providers 为空）。
                     // 原来只有一闪而过的 toast，用户看不出是哪一种，以为是界面卡住。
