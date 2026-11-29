@@ -602,6 +602,8 @@ pub static EN: &[(&str, &str)] = &[
     ("无法检查目录内容: {}", "Cannot inspect directory contents: {}"),
     ("无法检查目标目录: {}", "Cannot inspect target directory: {}"),
     ("无法访问剪贴板: {}", "Cannot access clipboard: {}"),
+    ("无法读取远程配置：{}", "Cannot read the remote configuration: {}"),
+    ("远程配置没有有效的类型。", "The remote configuration has no valid backend type."),
     ("无法读取文件信息: {}", "Cannot read file info: {}"),
     ("无法读取配置文件路径：{}", "Cannot read config file path: {}"),
     ("无法进入 {}", "Cannot enter {}"),

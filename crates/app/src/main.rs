@@ -11,6 +11,7 @@ mod cli;
 mod conf_io;
 mod config;
 mod core;
+mod file_history;
 mod files_mkdir;
 mod http;
 mod icon_asset;
@@ -109,6 +110,10 @@ enum Cmd {
     FilesUp {
         seq: i32,
     },
+    FilesHistory {
+        step: file_history::Step,
+        seq: i32,
+    },
     FilesDownload {
         name: String,
         local: PathBuf,
@@ -125,11 +130,13 @@ enum Cmd {
         is_dir: bool,
     },
     FilesRename {
+        target: BrowserTarget,
         from: String,
         to: String,
         is_dir: bool,
     },
     FilesCopy {
+        target: BrowserTarget,
         name: String,
         is_dir: bool,
     },
@@ -219,6 +226,7 @@ enum Cmd {
     },
     /// 「移动到…」：把当前项移到目标目录
     FilesMove {
+        target: BrowserTarget,
         name: String,
         is_dir: bool,
         dest: String,
@@ -391,6 +399,7 @@ struct Ctx {
     /// 不再经由进程管理器，从而与「rclone 进程是谁拉起的」解耦。
     rc: Arc<RcState>,
     files_mkdir: tokio::sync::Mutex<()>,
+    file_history: std::sync::Mutex<file_history::History>,
     connect_gate: tokio::sync::Mutex<()>,
     verified_connection: std::sync::Mutex<Option<(u64, ConnView)>>,
     host: Arc<plugin_host::PluginHost>,
@@ -3727,6 +3736,7 @@ fn main() {
     let ctx = Arc::new(Ctx {
         rc: rc.clone(),
         files_mkdir: tokio::sync::Mutex::new(()),
+        file_history: std::sync::Mutex::default(),
         connect_gate: tokio::sync::Mutex::new(()),
         verified_connection: std::sync::Mutex::new(None),
         host,
@@ -5761,6 +5771,12 @@ fn accept_file_listing(ui: &MainWindow, rc: &RcState, listing: &FileListing) -> 
         && files_pos(ui) == listing.pos
 }
 
+fn update_history_buttons(ui: &MainWindow, history: &file_history::History) {
+    let g = ui.global::<FilesG>();
+    g.set_can_go_back(history.target(file_history::Step::Back).is_some());
+    g.set_can_go_forward(history.target(file_history::Step::Forward).is_some());
+}
+
 static FILE_LIST_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn finish_file_refresh(
@@ -5769,14 +5785,17 @@ async fn finish_file_refresh(
     listing: FileListing,
     result: Result<Vec<FileRow>, String>,
 ) {
-    let rc = ctx.rc.clone();
+    let ctx = ctx.clone();
     let _ = read_ui(ui, move |ui| {
-        if !accept_file_listing(&ui, &rc, &listing) {
+        if !accept_file_listing(&ui, &ctx.rc, &listing) {
             return;
         }
         let g = ui.global::<FilesG>();
         g.set_listed(result.is_ok());
         g.set_list_error(result.is_err());
+        let mut history = ctx.file_history.lock().unwrap();
+        history.scope(listing.epoch, &listing.pos.0);
+        update_history_buttons(&ui, &history);
         if result.is_ok() {
             FILE_ROWS_EPOCH.store(listing.epoch, std::sync::atomic::Ordering::Release);
         }
@@ -5799,12 +5818,30 @@ async fn files_navigate(
     target: String,
     seq: i32,
     fail_prefix: String,
+    step: file_history::Step,
 ) {
     let _flight = FILE_LIST_GATE.lock().await;
     let Some(listing) = begin_file_listing(ctx, ui, seq).await else {
         return;
     };
     let remote = listing.pos.0.clone();
+    let target = if matches!(step, file_history::Step::New) {
+        Some(target)
+    } else {
+        let mut history = ctx.file_history.lock().unwrap();
+        history.scope(listing.epoch, &remote);
+        history.target(step).map(str::to_owned)
+    };
+    let Some(target) = target else {
+        let ctx = ctx.clone();
+        let _ = read_ui(ui, move |ui| {
+            if accept_file_listing(&ui, &ctx.rc, &listing) {
+                update_history_buttons(&ui, &ctx.file_history.lock().unwrap());
+            }
+        })
+        .await;
+        return;
+    };
     // 进入子目录 / 返回上级 / 点面包屑都从这里过：插件不在就别往下走了
     if let Some(msg) = remote_blocked(ctx, &remote).await {
         let rc = ctx.rc.clone();
@@ -5844,9 +5881,9 @@ async fn files_navigate(
             }
         };
 
-    let rc = ctx.rc.clone();
+    let ctx = ctx.clone();
     let _ = read_ui(ui, move |ui| {
-        if !accept_file_listing(&ui, &rc, &listing) {
+        if !accept_file_listing(&ui, &ctx.rc, &listing) {
             return;
         }
         let g = ui.global::<FilesG>();
@@ -5854,6 +5891,10 @@ async fn files_navigate(
         match res {
             Ok(rows) => {
                 FILE_ROWS_EPOCH.store(listing.epoch, std::sync::atomic::Ordering::Release);
+                let mut history = ctx.file_history.lock().unwrap();
+                history.scope(listing.epoch, &remote);
+                history.commit(step, &listing.pos.1, &target);
+                update_history_buttons(&ui, &history);
                 g.set_path(target.clone().into());
                 apply_crumbs(&ui, file_crumbs(&remote, &target));
                 set_file_entries(&ui, rows);
@@ -6186,11 +6227,19 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             let (_, path) = ui_files_pos(ui).await;
             let target = join_path(&path, &name);
             let fail = rcgui_i18n::f("无法进入 {}", &[&(name)]);
-            files_navigate(ctx, ui, target, seq, fail).await;
+            files_navigate(ctx, ui, target, seq, fail, file_history::Step::New).await;
             false
         }
         Cmd::FilesJump { path, seq } => {
-            files_navigate(ctx, ui, path, seq, rcgui_i18n::t("无法打开该路径").into()).await;
+            files_navigate(
+                ctx,
+                ui,
+                path,
+                seq,
+                rcgui_i18n::t("无法打开该路径").into(),
+                file_history::Step::New,
+            )
+            .await;
             false
         }
         Cmd::FilesUp { seq } => {
@@ -6201,6 +6250,19 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 parent_path(&path),
                 seq,
                 rcgui_i18n::t("返回上级失败").into(),
+                file_history::Step::New,
+            )
+            .await;
+            false
+        }
+        Cmd::FilesHistory { step, seq } => {
+            files_navigate(
+                ctx,
+                ui,
+                String::new(),
+                seq,
+                rcgui_i18n::t("无法打开该路径").into(),
+                step,
             )
             .await;
             false
@@ -6366,8 +6428,20 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             });
             false
         }
-        Cmd::FilesMove { name, is_dir, dest } => {
-            let (remote, path) = ui_files_pos(ui).await;
+        Cmd::FilesMove {
+            target,
+            name,
+            is_dir,
+            dest,
+        } => {
+            let BrowserTarget {
+                remote,
+                path,
+                epoch,
+            } = target;
+            if !ctx.rc.is_live() || ctx.rc.epoch() != epoch {
+                return false;
+            }
             if remote.is_empty() || name.is_empty() {
                 return false;
             }
@@ -6389,6 +6463,9 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 return false;
             }
             let client = ctx.rc.client().await;
+            if !ctx.rc.is_live() || ctx.rc.epoch() != epoch {
+                return false;
+            }
             let fs = format!("{remote}:");
             // 目标目录已有同名项时拒绝，绝不悄悄覆盖用户数据
             match client.list(&fs, &dest, None).await {
@@ -6549,7 +6626,12 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             }
             false
         }
-        Cmd::FilesRename { from, to, is_dir } => {
+        Cmd::FilesRename {
+            target,
+            from,
+            to,
+            is_dir,
+        } => {
             if to.trim().is_empty() || to == from {
                 return false;
             }
@@ -6559,12 +6641,22 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 toast(ui, 2, rcgui_i18n::t("名称不能包含路径分隔符"));
                 return false;
             }
-            let (remote, path) = ui_files_pos(ui).await;
+            let BrowserTarget {
+                remote,
+                path,
+                epoch,
+            } = target;
+            if !ctx.rc.is_live() || ctx.rc.epoch() != epoch {
+                return false;
+            }
             if let Some(msg) = remote_write_blocked(&ctx, &remote).await {
                 toast(ui, 2, msg);
                 return false;
             }
             let client = ctx.rc.client().await;
+            if !ctx.rc.is_live() || ctx.rc.epoch() != epoch {
+                return false;
+            }
             let fs = format!("{remote}:");
             if is_dir {
                 // 目录重命名：`operations/movefile` 只认文件，对目录会回
@@ -6648,9 +6740,23 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             }
             false
         }
-        Cmd::FilesCopy { name, is_dir } => {
-            let (remote, path) = ui_files_pos(ui).await;
+        Cmd::FilesCopy {
+            target,
+            name,
+            is_dir,
+        } => {
+            let BrowserTarget {
+                remote,
+                path,
+                epoch,
+            } = target;
+            if !ctx.rc.is_live() || ctx.rc.epoch() != epoch {
+                return false;
+            }
             let client = ctx.rc.client().await;
+            if !ctx.rc.is_live() || ctx.rc.epoch() != epoch {
+                return false;
+            }
             let fs = format!("{remote}:");
             let entries = client.list(&fs, &path, None).await.unwrap_or_default();
             if is_dir {
@@ -8014,6 +8120,9 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 g.set_edit_name("".into());
                 g.set_edit_params("".into());
                 g.set_type_idx(-1);
+                g.set_types(ModelRc::default());
+                g.set_edit_fields(ModelRc::default());
+                g.set_provider_desc("".into());
                 g.set_show_advanced(false);
                 g.set_show_raw(false);
                 g.set_show_editor(true);
@@ -8079,7 +8188,7 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                             .set_edit_params(seed.as_str().into());
                     }
                 });
-                if empty {
+                if empty || providers["providers"].as_array().is_none() {
                     let why = ctx2
                         .providers
                         .error(&ctx2.rc)
@@ -8186,7 +8295,7 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 _ => return false,
             };
             // 只有真的换了类型才需要换表单。
-            let switched_to = if result.switched {
+            let switched_to = if result.switched || keep.is_none() {
                 result.idx.and_then(|i| shown.get(i)).cloned()
             } else {
                 None
@@ -8242,35 +8351,50 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
         Cmd::RemoteEditLoad { name } => {
             // 类型没有实现的远程不给改配置：保存时会把参数重写成「普通 webdav」，
             // 标记键一旦被抹掉，装回插件它就再也认不回自己是 K-Vault 了。
+            let stamp = ctx.providers.stamp(&ctx.rc);
             if let Some(msg) = remote_blocked(ctx, &name).await {
                 toast(ui, 2, msg);
                 return false;
             }
-            let stamp = ctx.providers.stamp(&ctx.rc);
             let client = ctx.rc.client().await;
-            let dump = client.config_dump().await.unwrap_or(json!({}));
-            let entry = dump.get(&name).cloned().unwrap_or(json!({}));
-            let ty = entry
+            if !ctx.rc.is_live() || ctx.providers.stamp(&ctx.rc) != stamp {
+                toast(ui, 2, rcgui_i18n::t("未连接"));
+                return false;
+            }
+            let existing_params = match client.config_get(&name).await {
+                Ok(params) => params,
+                Err(e) => {
+                    toast(
+                        ui,
+                        2,
+                        rcgui_i18n::f("无法读取远程配置：{}", &[&e.kind.label()]),
+                    );
+                    return false;
+                }
+            };
+            let Some(ty) = existing_params
                 .get("type")
-                .and_then(|x| x.as_str())
-                .unwrap_or("local")
-                .to_string();
-            let params_text = entry
-                .as_object()
-                .map(|o| {
-                    o.iter()
-                        .filter(|(k, _)| *k != "type")
-                        .map(|(k, v)| format!("{}={}", k, v.as_str().unwrap_or(&v.to_string())))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default();
-            let existing_params = entry.as_object().cloned().unwrap_or_default();
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+            else {
+                toast(ui, 2, rcgui_i18n::t("远程配置没有有效的类型。"));
+                return false;
+            };
+            let params_text = existing_params
+                .iter()
+                .filter(|(k, _)| *k != "type")
+                .map(|(k, v)| format!("{}={}", k, v.as_str().unwrap_or(&v.to_string())))
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                );
+            let entry = Value::Object(existing_params.clone());
             // 存进 rclone 的 `type` 只是后端（K-Vault 存的是 `webdav`），所以「该显示成
             // 哪个类型」得另算：参数里有标记、且当前有插件声明那个类型 id，才显示插件
             // 给的名字；插件不在就老实显示 `webdav` —— 它现在确实只是一个 webdav 远程。
             let derived = remote_types::collect(ctx);
-            let ty = display_type_of(&entry, &ty, &derived);
+            let ty = display_type_of(&entry, ty, &derived);
             let choice = edit_single_choice(&ty, &derived);
             let providers = get_providers(&ctx).await;
             // 参数表按后端取：派生类型落盘就是 base_type，它自己没有另一张参数表。
@@ -8280,16 +8404,15 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             // 既有远程的类型下拉是只读的，只显示当前这一项。平行表也重置成这一项：
             // 保存时要靠它拿回同一个真实类型（派生类型落 base_type，不能让显示名
             // 参与往返，否则插件改一次措辞就会把 type 写坏）。
-            let choice_idx = match ctx.type_choices.lock() {
-                Ok(mut t) => t.reset(vec![choice.clone()], Some(&choice.id)),
-                Err(_) => 0,
-            };
+            let mut table = TypeChoices::default();
+            let choice_idx = table.reset(vec![choice.clone()], Some(&choice.id));
+            table.stamp = Some(stamp);
             let ctx = ctx.clone();
             let _ = ui.upgrade_in_event_loop(move |ui| {
                 if ctx.providers.stamp(&ctx.rc) != stamp {
                     return;
                 }
-                ctx.type_choices.lock().unwrap().stamp = Some(stamp);
+                *ctx.type_choices.lock().unwrap() = table;
                 let g = ui.global::<RemotesG>();
                 let one = std::slice::from_ref(&choice);
                 push_type_choices(&ui, one, choice_idx);
@@ -8350,7 +8473,12 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             // 否则 rclone 会抛一句用户看不懂的错（常见于 teldrive 只在 fork 里）。
             if choice.derived {
                 let providers = get_providers(ctx).await;
-                if let Some(false) = remote_types::backend_available(&providers, &choice.backend) {
+                let available = remote_types::backend_available(&providers, &choice.backend);
+                if is_new && available.is_none() {
+                    toast(ui, 2, rcgui_i18n::t("rclone 未返回后端类型列表"));
+                    return false;
+                }
+                if available == Some(false) {
                     toast(
                         ui,
                         2,
@@ -10259,6 +10387,19 @@ fn browser_target(ui: &MainWindow, rc: &RcState) -> Option<BrowserTarget> {
 
 static FILE_ROWS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
+fn browser_selected_action(
+    ui: &MainWindow,
+    rc: &RcState,
+    idx: i32,
+) -> Option<(BrowserTarget, FileRow)> {
+    let g = ui.global::<FilesG>();
+    if idx < 0 || g.get_op_idx() != idx || g.get_op_revision() != g.get_revision() {
+        return None;
+    }
+    let target = browser_target(ui, rc)?;
+    Some((target, g.get_entries().row_data(idx as usize)?))
+}
+
 fn files_pos(ui: &MainWindow) -> (String, String) {
     let g = ui.global::<FilesG>();
     let remote = usize::try_from(g.get_remote_idx())
@@ -10376,6 +10517,33 @@ fn wire_callbacks(
             let _ = tx.send(Cmd::FilesUp { seq: g.get_seq() });
         }
     });
+    ui.on_files_history({
+        let tx = tx.clone();
+        let ui = ui.as_weak();
+        move |forward| {
+            let Some(ui) = ui.upgrade() else { return };
+            let g = ui.global::<FilesG>();
+            let ready = if forward {
+                g.get_can_go_forward()
+            } else {
+                g.get_can_go_back()
+            };
+            if g.get_loading() || !ready {
+                return;
+            }
+            g.set_loading(true);
+            g.set_seq(g.get_seq().wrapping_add(1));
+            let step = if forward {
+                file_history::Step::Forward
+            } else {
+                file_history::Step::Back
+            };
+            let _ = tx.send(Cmd::FilesHistory {
+                step,
+                seq: g.get_seq(),
+            });
+        }
+    });
     ui.on_files_mkdir({
         let tx = tx.clone();
         let ui = ui.as_weak();
@@ -10416,35 +10584,36 @@ fn wire_callbacks(
     });
     ui.on_files_rename({
         let tx = tx.clone();
+        let rc = _ctx.rc.clone();
         let ui = ui.as_weak();
         move |i| {
-            let (name, new_name, is_dir) = ui
-                .upgrade()
-                .map(|ui| {
-                    let g = ui.global::<FilesG>();
-                    let row = g.get_entries().row_data(i as usize);
-                    let name = row.as_ref().map(|r| r.name.to_string()).unwrap_or_default();
-                    let is_dir = row.as_ref().map(|r| r.is_dir).unwrap_or(false);
-                    (name, g.get_rename_name().to_string(), is_dir)
-                })
-                .unwrap_or_default();
+            let Some(ui) = ui.upgrade() else { return };
+            let g = ui.global::<FilesG>();
+            let Some((target, row)) = browser_selected_action(&ui, &rc, i) else {
+                return;
+            };
             let _ = tx.send(Cmd::FilesRename {
-                from: name,
-                to: new_name,
-                is_dir,
+                target,
+                from: row.name.to_string(),
+                to: g.get_rename_name().to_string(),
+                is_dir: row.is_dir,
             });
         }
     });
     ui.on_files_copy({
         let tx = tx.clone();
+        let rc = _ctx.rc.clone();
         let ui = ui.as_weak();
         move |i| {
-            let (name, is_dir) = ui
-                .upgrade()
-                .and_then(|ui| ui.global::<FilesG>().get_entries().row_data(i as usize))
-                .map(|r| (r.name.to_string(), r.is_dir))
-                .unwrap_or_default();
-            let _ = tx.send(Cmd::FilesCopy { name, is_dir });
+            let Some(ui) = ui.upgrade() else { return };
+            let Some((target, row)) = browser_selected_action(&ui, &rc, i) else {
+                return;
+            };
+            let _ = tx.send(Cmd::FilesCopy {
+                target,
+                name: row.name.to_string(),
+                is_dir: row.is_dir,
+            });
         }
     });
     // ---- 会话 18：上传 / 排序 / 多选 ----
@@ -10691,10 +10860,18 @@ fn wire_callbacks(
     ui.on_files_move_confirm({
         let tx = tx.clone();
         let ui = ui.as_weak();
+        let rc = _ctx.rc.clone();
         move || {
             let Some(ui) = ui.upgrade() else { return };
             let g = ui.global::<FilesG>();
+            let Some((target, row)) = browser_selected_action(&ui, &rc, g.get_op_idx()) else {
+                return;
+            };
+            if !g.get_move_ready() || row.name != g.get_move_name() {
+                return;
+            }
             let _ = tx.send(Cmd::FilesMove {
+                target,
                 name: g.get_move_name().to_string(),
                 is_dir: g.get_move_is_dir(),
                 dest: g.get_move_path().to_string(),
@@ -13202,7 +13379,7 @@ mod tests {
                 "client.copyfile(",
             ),
             ("Cmd::FilesMoveList { path, seq } => {", "client.list("),
-            ("Cmd::RemoteEditLoad { name } => {", "client.config_dump("),
+            ("Cmd::RemoteEditLoad { name } => {", "client.config_get("),
         ] {
             let body = crate::source_scan::region(prod, marker, "\n        Cmd::")
                 .or_else(|| {

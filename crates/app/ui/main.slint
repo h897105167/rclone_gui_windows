@@ -320,6 +320,8 @@ export global FilesG {
     in-out property <bool> list-error: false;
     in-out property <int> revision: 0;
     in-out property <int> op-revision: -1;
+    in-out property <bool> can-go-back: false;
+    in-out property <bool> can-go-forward: false;
     // 请求序号：新请求递增，旧请求的迟到结果按序号丢弃
     in-out property <int> seq: 0;
     in-out property <int> sel: -1;
@@ -1460,7 +1462,7 @@ component FileCrumb inherits Rectangle {
     border-radius: ThemeG.radius-s;
     border-width: keys.has-focus ? 2px : 0px;
     border-color: ThemeG.accent;
-    background: pointer.has-hover ? ThemeG.hover : transparent;
+    background: crumb-touch.has-hover ? ThemeG.hover : transparent;
     accessible-role: button;
     accessible-label: root.action-label;
     accessible-action-default => { root.clicked(); }
@@ -1473,7 +1475,7 @@ component FileCrumb inherits Rectangle {
         color: root.current ? ThemeG.text : ThemeG.text-dim;
         vertical-alignment: center;
     }
-    pointer := TouchArea {
+    crumb-touch := TouchArea {
         mouse-cursor: pointer;
         clicked => { keys.focus(); root.clicked(); }
     }
@@ -1657,10 +1659,10 @@ component LocalPane inherits Rectangle {
                         key-pressed(e) => {
                             if (e.text == Key.UpArrow || e.text == Key.DownArrow) {
                                 LocalG.sel = LocalG.sel < 0 ? 0 : max(0, min(LocalG.entries.length - 1, LocalG.sel + (e.text == Key.UpArrow ? -1 : 1)));
-                                    if (LocalG.sel + 1) * 38px > local-list.height - local-list.viewport-y {
-                                    local-list.viewport-y = min(0px, local-list.height - (LocalG.sel + 1) * 38px);
-                                } else if LocalG.sel * 38px < -local-list.viewport-y {
-                                    local-list.viewport-y = -LocalG.sel * 38px;
+                                    if (LocalG.sel + 1) * 38px > local-list.height - local-list.content-y {
+                                    local-list.content-y = min(0px, local-list.height - (LocalG.sel + 1) * 38px);
+                                } else if LocalG.sel * 38px < -local-list.content-y {
+                                    local-list.content-y = -LocalG.sel * 38px;
                                 }
                                 return accept;
                             }
@@ -2058,6 +2060,7 @@ component FilesView inherits Rectangle {
     callback copy-link(int);
     // 面包屑：跳到某一级
     callback crumb-nav(string);
+    callback history-nav(bool);
     // 路径框宽度变化：按可用宽度重新折叠祖先
     callback crumb-refit(length);
     // 下载到指定目录
@@ -2121,7 +2124,6 @@ component FilesView inherits Rectangle {
             root.menu-ax = max(0px, min(ax, root.width - 190px));
             root.menu-ay = max(0px, min(ay, root.height - 265px));
             ctx.show();
-            first-action.focus();
         }
     }
 
@@ -2141,6 +2143,8 @@ component FilesView inherits Rectangle {
                 current-index <=> FilesG.remote-idx;
                 selected(t) => {
                     FilesG.path = "";
+                    FilesG.can-go-back = false;
+                    FilesG.can-go-forward = false;
                     FilesG.listed = false;
                     FilesG.list-error = false;
                     FilesG.entries = [];
@@ -2173,6 +2177,9 @@ component FilesView inherits Rectangle {
             spacing: 6px;
             height: 32px;
             IconBtn { label: "\u{E74A}"; a11y-label: @tr("返回上一级"); clicked => { if DashboardG.running && !FilesG.loading && FilesG.path != "" { root.go-up(); } } }
+            // 历史与上一级分开：历史回到实际浏览过的位置。
+            PillBtn { label: @tr("后退"); compact: true; disabled: !DashboardG.running || FilesG.loading || !FilesG.can-go-back; clicked => { root.history-nav(false); } }
+            PillBtn { label: @tr("前进"); compact: true; disabled: !DashboardG.running || FilesG.loading || !FilesG.can-go-forward; clicked => { root.history-nav(true); } }
             // 路径面包屑：每一级可点，点击退回该级（像资源管理器）。
             // 宽度不够时由 Rust 侧按估算文字宽度把左侧祖先折叠成「…」，
             // 最右的当前目录始终保留；点「…」列出被折叠的祖先。
@@ -2363,10 +2370,10 @@ component FilesView inherits Rectangle {
                             key-pressed(e) => {
                                 if (e.text == Key.UpArrow || e.text == Key.DownArrow) {
                                     FilesG.sel = FilesG.sel < 0 ? 0 : max(0, min(FilesG.entries.length - 1, FilesG.sel + (e.text == Key.UpArrow ? -1 : 1)));
-                                    if (FilesG.sel + 1) * 38px > remote-list.height - remote-list.viewport-y {
-                                        remote-list.viewport-y = remote-list.height - (FilesG.sel + 1) * 38px;
-                                    } else if FilesG.sel * 38px < -remote-list.viewport-y {
-                                        remote-list.viewport-y = -FilesG.sel * 38px;
+                                    if (FilesG.sel + 1) * 38px > remote-list.height - remote-list.content-y {
+                                        remote-list.content-y = remote-list.height - (FilesG.sel + 1) * 38px;
+                                    } else if FilesG.sel * 38px < -remote-list.content-y {
+                                        remote-list.content-y = -FilesG.sel * 38px;
                                     }
                                     return accept;
                                 }
@@ -2542,7 +2549,7 @@ component FilesView inherits Rectangle {
             VerticalLayout {
                 padding: 4px;
                 spacing: 2px;
-                first-action := MenuItemBtn {
+                MenuItemBtn {
                     glyph: "\u{E896}";
                     label: @tr("下载到当前本地目录");
                     clicked => { ctx.close(); if root.valid-target { root.download-here(); } }
@@ -2572,7 +2579,7 @@ component FilesView inherits Rectangle {
                 MenuItemBtn {
                     glyph: "\u{E8AC}";
                     label: @tr("重命名");
-                    clicked => { ctx.close(); if root.valid-target { rnp.show(); rename-input.focus(); } }
+                    clicked => { ctx.close(); if root.valid-target { rnp.show(); } }
                 }
                 MenuItemBtn {
                     glyph: "\u{E8C8}";
@@ -2636,7 +2643,7 @@ component FilesView inherits Rectangle {
                 FieldLabel { text: @tr("重命名 {}", root.op-name); }
                 HorizontalLayout {
                     spacing: 8px;
-                    rename-input := LineEdit {
+                    LineEdit {
                         accessible-label: @tr("新名称");
                         width: 190px;
                         text <=> FilesG.rename-name;
@@ -6504,6 +6511,7 @@ export component MainWindow inherits Window {
     callback files-refresh();
     callback files-open(int);
     callback files-up();
+    callback files-history(bool);
     callback files-mkdir();
     callback files-del(int);
     callback files-rename(int);
@@ -6911,6 +6919,7 @@ export component MainWindow inherits Window {
                     refresh => { root.files-refresh(); }
                     open-row(i) => { root.files-open(i); }
                     go-up => { root.files-up(); }
+                    history-nav(forward) => { root.files-history(forward); }
                     mkdir => { root.files-mkdir(); }
                     del-row(i) => { root.files-del(i); }
                     rename-row(i) => { root.files-rename(i); }

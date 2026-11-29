@@ -1407,3 +1407,9 @@ msgstr "Remote ownership record \"{}\" has an invalid plugin id: \"{}\""
 
 msgid "远程归属记录 \"{}\" 的标记键 \"{}\" 不合法"
 msgstr "Remote ownership record \"{}\" has an invalid marker key: \"{}\""
+
+msgid "后退"
+msgstr "Back"
+
+msgid "前进"
+msgstr "Forward"
