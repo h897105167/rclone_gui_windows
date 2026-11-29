@@ -200,10 +200,11 @@ try {
     $providerNames = @(
         foreach ($provider in $registry.providers) {
             # Name is the registered backend ID, not Prefix or a display label.
-            if ($provider.Name -isnot [string] -or $provider.Name -cnotmatch '^[a-z0-9][a-z0-9_-]*$') {
-                throw 'RC config/providers returned an invalid provider ID.'
+            $id = $provider['Name']
+            if ($id -isnot [string] -or [string]::IsNullOrWhiteSpace($id) -or $id -match '[\p{C}]') {
+                throw 'RC config/providers returned a missing or malformed Name.'
             }
-            $provider.Name
+            $id
         }
     )
     $sorted = @($providerNames | Sort-Object -CaseSensitive -Unique)
