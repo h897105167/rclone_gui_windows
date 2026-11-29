@@ -315,9 +315,7 @@ fn drop_caches(ctx: &Ctx) {
     *ctx.tasks_live.lock().unwrap_or_else(|e| e.into_inner()) = None;
     // providers 是完整的后端参数模板 JSON，几十 KB 起步；清掉后下一次刷新会重新
     // `config/providers`（离线时走已有的失败提示路径）。
-    *ctx.providers_cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+    ctx.providers.invalidate();
     // wasm 编译产物最占内存，插件调用又低频，重编译的代价换来的是真释放。
     ctx.host.clear_cache();
 }

@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use rcgui_rc::{ListEntry, RcClient};
 use serde_json::Value;
-use slint::Weak;
+use slint::{ComponentHandle, Weak};
 
 use crate::{
     file_rows, files_pos, join_path, read_ui, remote_write_blocked, set_file_entries, toast,

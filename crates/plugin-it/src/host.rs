@@ -155,6 +155,10 @@ impl CapProvider for MockHost {
             "http.text" | "http.json" => self.http_text(&params).await,
             // 唯一不重写的能力：真的 multipart 发送器，与主程序调用的是同一份。
             "http.upload" => {
+                // 各夹具有独立的站点和授权键，但真实发送器的上传名额是进程级的。
+                // 只在委派这项能力时排队，避免并行用例彼此触发 UPLOAD_BUSY。
+                static UPLOAD_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+                let _upload_slot = UPLOAD_GATE.lock().await;
                 let plugin = params
                     .get("_plugin")
                     .and_then(|v| v.as_str())
