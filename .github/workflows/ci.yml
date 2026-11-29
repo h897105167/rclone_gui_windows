@@ -93,13 +93,18 @@ jobs:
             $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'rclone-gui' -and $_.profile.test -and $_.executable
           })
           if ($app.Count -ne 1) { throw 'Expected one RCGUI test executable.' }
+          $appExe = $app[0].executable
           foreach ($source in @('extra', 'upstream')) {
             $coreDir = Join-Path $env:RUNNER_TEMP "rcgui-app-s3-$source"
             ./scripts/fetch_core.ps1 -Source $source -Dest $coreDir
             $core = Join-Path $coreDir 'rclone.exe'
-            python -I ./scripts/test-s3-empty-directories.py $core -- $app[0].executable --ignored --exact files_mkdir::tests::file_browser_creates_s3_empty_folder
+            python -I ./scripts/test-s3-empty-directories.py $core -- $appExe --ignored --exact files_mkdir::tests::file_browser_creates_s3_empty_folder
             if ($LASTEXITCODE -ne 0) { throw "RCGUI S3 fixture failed with $source." }
           }
+          $env:RCGUI_TEST_CORE_EXTRA = Join-Path $env:RUNNER_TEMP 'rcgui-app-s3-extra/rclone.exe'
+          $env:RCGUI_TEST_CORE_OFFICIAL = Join-Path $env:RUNNER_TEMP 'rcgui-app-s3-upstream/rclone.exe'
+          & $appExe --exact core::tests::resolve_uses_real_packaged_core_flavors --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Managed core selection fixture failed.' }
 
   cross-repo:
     name: 跨仓库集成（真插件 wasm）
@@ -234,9 +239,8 @@ jobs:
 
   package-smoke:
     name: 打包流程和包内内核冒烟
-    needs: test
     runs-on: windows-latest
-    # 复用 test 已经构建好的 target，正常情况下几分钟内结束。
+    # 使用发布构建缓存，与 Windows 测试独立运行。
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -262,12 +266,6 @@ jobs:
 
       - name: 取 upstream 内核
         run: ./scripts/fetch_core.ps1 -Force -Source upstream -Dest (Join-Path $env:RUNNER_TEMP 'rcgui-core-upstream')
-
-      - name: 用两份真实内核验证托管选择
-        run: |
-          $env:RCGUI_TEST_CORE_EXTRA = Join-Path $env:RUNNER_TEMP 'rcgui-core-default/rclone.exe'
-          $env:RCGUI_TEST_CORE_OFFICIAL = Join-Path $env:RUNNER_TEMP 'rcgui-core-upstream/rclone.exe'
-          cargo test --locked -p rclone-gui resolve_uses_real_packaged_core_flavors -- --nocapture
 
       # 只编译一次发布版本；两个档位都由正式的打包脚本生成并校验。
       - name: 编译并打包默认便携版
