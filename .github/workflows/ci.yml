@@ -1,14 +1,14 @@
-# 持续集成：格式、编译检查、单元测试，外加一次“打包流程冒烟”。
+# 持续集成：格式、编译检查、单元测试，外加便携打包与包内内核的 RC 冒烟。
 #
-# 这里不判断界面好不好用。Slint 窗口、拖拽、和真实 rclone 的交互在云上跑不了，
-# 那部分由人工在本机验收（见 CONTRIBUTING.md 的审查门槛）。
+# 内核检查只读回环 RC 的版本、路径和原生后端注册表。Slint 窗口、拖拽、
+# 真实远端与挂载仍由人工验收（见 CONTRIBUTING.md 的审查门槛）。
 # 真正出发布件的流程在 release.yml，只有打 tag 或人工触发才会跑；人工触发只把安装包
 # 和便携版留成 workflow artifact，不创建 Release。
 name: ci
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, fix/rcgui-files-core]
   pull_request:
   workflow_dispatch:
   # 每天也跑一次：依赖、runner 镜像、宿主协议任何一边悄悄变了，没人推代码也能发现。
@@ -181,8 +181,43 @@ jobs:
       - name: cargo test -p plugin_it
         run: cargo test -p plugin_it -- --nocapture
 
+  published-core-proof:
+    name: 已发布便携包内核证明（v0.3.6）
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # 不等 Rust 编译；验证固定的已发布资产和同一 tag 的内核清单。
+      - name: 下载并检查已发布的便携包
+        shell: pwsh
+        run: |
+          $tag = 'v0.3.6'
+          $repo = 'h897105167/rclone_gui_windows'
+          $base = "https://github.com/$repo/releases/download/$tag"
+          $asset = "RCGUI-$($tag.Substring(1))-windows-x64-portable.zip"
+          $download = Join-Path $env:RUNNER_TEMP 'rcgui-published-download'
+          New-Item -ItemType Directory -Path $download | Out-Null
+          $zip = Join-Path $download $asset
+          $sums = Join-Path $download 'SHA256SUMS'
+          $manifest = Join-Path $download 'core-manifest.json'
+          Invoke-WebRequest -Uri "$base/$asset" -OutFile $zip -TimeoutSec 120
+          Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile $sums -TimeoutSec 30
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$repo/$tag/packaging/core-manifest.json" -OutFile $manifest -TimeoutSec 30
+          ./scripts/verify-core-providers.ps1 -PortableZip $zip -Checksums $sums -ManifestPath $manifest -EvidencePath core-proof-published.json
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && hashFiles('core-proof-published.json') != '' }}
+        with:
+          name: core-proof-published-v0.3.6
+          path: core-proof-published.json
+          if-no-files-found: error
+          retention-days: 7
+
   package-smoke:
-    name: 打包流程冒烟
+    name: 打包流程和包内内核冒烟
     needs: test
     runs-on: windows-latest
     # 复用 test 已经构建好的 target，正常情况下几分钟内结束。
@@ -205,30 +240,44 @@ jobs:
       - name: 取插件（哈希不符即失败）
         run: ./scripts/fetch_plugins.ps1
 
-      # 这里必须真的取内核：打包脚本要求 core\rclone.exe 与它的许可证同时在包里，
-      # 缺了就中止。CI 跑一遍才能证明"按清单下载 + 校验"这条路是通的。
-      - name: 构建 release（含内核）
-        run: ./scripts/build.ps1 -Release
+      # 两份内核各自按清单新取一次，不复用 target 缓存。默认来源仍由清单决定。
+      - name: 取默认内核
+        run: ./scripts/fetch_core.ps1 -Force -Dest (Join-Path $env:RUNNER_TEMP 'rcgui-core-default')
 
-      # 只验证"整理目录 → 查绝对路径与凭据 → 打 zip → 写 SHA256SUMS"这条链能跑通。
-      # 安装包需要 Inno Setup，留给 release.yml：那里才有真正的发布上下文。
-      - name: 打包（不含安装包）
-        run: ./scripts/build-release.ps1 -SkipBuild -SkipInstaller
+      - name: 取 upstream 内核
+        run: ./scripts/fetch_core.ps1 -Force -Source upstream -Dest (Join-Path $env:RUNNER_TEMP 'rcgui-core-upstream')
 
-      - name: 展示产物
+      # 只编译一次应用；两个档位都由正式的打包脚本生成并校验。
+      - name: 编译并打包默认便携版
+        id: portable-default
+        run: ./scripts/build-release.ps1 -SkipInstaller -SkipPlugins -SkipCore -CoreDir (Join-Path $env:RUNNER_TEMP 'rcgui-core-default')
+
+      - name: 打包 upstream 便携版
+        id: portable-upstream
+        run: ./scripts/build-release.ps1 -SkipBuild -SkipInstaller -SkipPlugins -SkipCore -CoreSource upstream -CoreDir (Join-Path $env:RUNNER_TEMP 'rcgui-core-upstream')
+
+      - name: 从 zip 验证默认内核
+        if: ${{ !cancelled() && steps.portable-default.outcome == 'success' }}
         run: |
-          Get-Content dist\SHA256SUMS
-          Get-ChildItem dist | Select-Object Name, Length
-          Get-ChildItem dist\RCGUI-*-windows-x64-portable\assets\plugins | Select-Object Name
-          # 打的是哪个内核来源，直接看这份记录：默认来源（增强版）时 source_key 是 extra。
-          Get-Content dist\RCGUI-*-windows-x64-portable\core\.fetched.json
+          $zips = @(Get-ChildItem dist -File -Filter 'RCGUI-*-windows-x64-portable.zip')
+          if ($zips.Count -ne 1) { throw 'Expected one default portable ZIP.' }
+          ./scripts/verify-core-providers.ps1 -PortableZip $zips[0].FullName -Checksums dist/SHA256SUMS -EvidencePath dist/core-proof-default.json
+
+      - name: 从 zip 验证 upstream 内核
+        if: ${{ !cancelled() && steps.portable-upstream.outcome == 'success' }}
+        run: |
+          $zips = @(Get-ChildItem dist -File -Filter 'RCGUI-*-windows-x64-portable-upstream.zip')
+          if ($zips.Count -ne 1) { throw 'Expected one upstream portable ZIP.' }
+          ./scripts/verify-core-providers.ps1 -PortableZip $zips[0].FullName -Checksums dist/SHA256SUMS-upstream -Source upstream -EvidencePath dist/core-proof-upstream.json
 
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.portable-default.outcome == 'success' }}
         with:
           name: package-smoke
-          # 注意：这个 zip 里没有安装包，不能当发布件用；内核与插件是完整校验过的。
+          # CI 冒烟证据，不是发布件。即使后端断言失败也保留已生成的证据。
           path: |
-            dist/RCGUI-*-windows-x64-portable.zip
-            dist/SHA256SUMS
+            dist/RCGUI-*-windows-x64-portable*.zip
+            dist/SHA256SUMS*
+            dist/core-proof-*.json
           if-no-files-found: error
           retention-days: 7
