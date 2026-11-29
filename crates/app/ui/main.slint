@@ -315,6 +315,11 @@ export global FilesG {
     in-out property <[FileRow]> entries: [];
     // 目录请求进行中：禁点文件 + spinner，成功后才更新路径
     in-out property <bool> loading: false;
+    // 区分未加载、空目录与请求失败；revision 标识当前表格快照。
+    in-out property <bool> listed: false;
+    in-out property <bool> list-error: false;
+    in-out property <int> revision: 0;
+    in-out property <int> op-revision: -1;
     // 请求序号：新请求递增，旧请求的迟到结果按序号丢弃
     in-out property <int> seq: 0;
     in-out property <int> sel: -1;
@@ -336,6 +341,7 @@ export global FilesG {
     in-out property <string> move-name: "";
     in-out property <bool> move-is-dir: false;
     in-out property <bool> move-busy: false;
+    in-out property <bool> move-ready: false;
     /// 浏览请求序号：迟到的旧结果按序号丢弃
     in-out property <int> move-seq: 0;
     // ---------------- 多选 / 排序 / 上传 ----------------
@@ -366,6 +372,7 @@ export global LocalG {
     in-out property <[FileRow]> entries: [];
     in-out property <int> sel: -1;
     in-out property <bool> loading: false;
+    in-out property <bool> list-error: false;
     /// 本机操作（列目录 / 上传）进行中：按钮置灰
     in-out property <bool> busy: false;
     // ---------------- 多选 / 排序（会话 19）----------------
@@ -1433,6 +1440,56 @@ component DashboardView inherits Rectangle {
     }
 }
 
+// Column heading with a visible sort direction; the focus and activation
+// behavior is shared with the other file commands.
+component FileSortHeader inherits PillBtn {
+    in property <string> title;
+    in property <bool> active;
+    in property <bool> descending;
+    compact: true;
+    label: root.title + (root.active ? (root.descending ? " ↓" : " ↑") : "");
+    hint: root.active ? (root.descending ? @tr("按降序排列") : @tr("按升序排列")) : "";
+}
+
+component FileCrumb inherits Rectangle {
+    in property <string> label;
+    in property <string> action-label: root.label;
+    in property <bool> current: false;
+    callback clicked;
+    width: label-text.preferred-width + 8px;
+    border-radius: ThemeG.radius-s;
+    border-width: keys.has-focus ? 2px : 0px;
+    border-color: ThemeG.accent;
+    background: pointer.has-hover ? ThemeG.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.action-label;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: keys;
+    label-text := Text {
+        x: 4px;
+        height: parent.height;
+        text: root.label;
+        font-size: 13px;
+        color: root.current ? ThemeG.text : ThemeG.text-dim;
+        vertical-alignment: center;
+    }
+    pointer := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { keys.focus(); root.clicked(); }
+    }
+    keys := FocusScope {
+        width: 0px;
+        height: 0px;
+        key-pressed(e) => {
+            if (e.text == Key.Space || e.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
 // ---- 本机窗格：文件页双栏的左半（请求 ⑧）----
 // 只做三件事：浏览本机目录、选中、把某一项传到右侧远程当前目录。
 // 列目录走 std::fs，不经 rclone —— 本机浏览不应该产生任何 RC 请求。
@@ -1486,16 +1543,23 @@ component LocalPane inherits Rectangle {
     private property <length> lead: LocalG.multi ? 52px : 32px;
 
     VerticalLayout {
-        padding-top: 24px;
-        padding-bottom: 24px;
-        padding-left: 18px;
+        padding-top: 16px;
+        padding-bottom: 16px;
+        padding-left: 16px;
         padding-right: 4px;
-        spacing: 12px;
+        spacing: 8px;
         HorizontalLayout {
             height: 36px;
             spacing: 6px;
             Text { text: @tr("本机"); font-size: 14px; font-weight: 600; color: ThemeG.text; vertical-alignment: center; }
-            IconBtn { label: "\u{E74A}"; a11y-label: @tr("返回上一级"); clicked => { root.go-up(); } }
+            Rectangle { horizontal-stretch: 1; }
+            PillBtn { label: @tr("选择…"); compact: true; disabled: LocalG.busy || LocalG.loading; clicked => { root.choose-dir(); } }
+            if !LocalG.multi : PillBtn { label: @tr("多选"); compact: true; disabled: LocalG.loading; clicked => { root.multi-toggle(); } }
+        }
+        HorizontalLayout {
+            height: 32px;
+            spacing: 6px;
+            IconBtn { label: "\u{E74A}"; a11y-label: @tr("返回上一级"); clicked => { if !LocalG.loading { root.go-up(); } } }
             Rectangle {
                 horizontal-stretch: 1;
                 min-width: 50px;
@@ -1515,13 +1579,16 @@ component LocalPane inherits Rectangle {
                     overflow: elide;
                 }
             }
-            PillBtn { label: @tr("选择…"); compact: true; disabled: LocalG.busy; clicked => { root.choose-dir(); } }
-            if !LocalG.multi : PillBtn {
-                label: @tr("多选");
-                compact: true;
-                clicked => { root.multi-toggle(); }
-            }
-            IconBtn { label: "\u{E72C}"; a11y-label: @tr("刷新"); clicked => { root.refresh(); } }
+            IconBtn { label: "\u{E72C}"; a11y-label: @tr("刷新"); clicked => { if !LocalG.loading { root.refresh(); } } }
+        }
+        FieldLabel {
+            text: LocalG.loading ? @tr("加载中…")
+                : LocalG.busy ? @tr("处理中…")
+                : LocalG.list-error ? @tr("无法读取目录，请重试")
+                : LocalG.path == "" ? @tr("目录尚未加载")
+                : LocalG.entries.length == 0 ? @tr("此文件夹为空")
+                : @tr("共 {} 项", LocalG.entries.length);
+            overflow: elide;
         }
         // 多选动作条：与右侧远程文件页同款，但只留「上传」
         if LocalG.multi : Rectangle {
@@ -1559,17 +1626,7 @@ component LocalPane inherits Rectangle {
                 Rectangle {
                     height: 30px;
                     background: ThemeG.panel-2;
-                    HorizontalLayout {
-                        padding-left: LocalG.multi ? 16px : 12px;
-                        padding-right: 12px;
-                        Rectangle {
-                            horizontal-stretch: 1;
-                            Text { text: @tr("名称"); font-size: 12px; color: ThemeG.text-dim; vertical-alignment: center; }
-                        }
-                        Text { text: @tr("大小"); font-size: 12px; color: ThemeG.text-dim; width: 62px; vertical-alignment: center; }
-                        Rectangle { width: 38px; }
-                    }
-                    // 表头右键同样给出刷新 / 排序
+                    // Behind the column buttons so they retain their pointer targets.
                     head-ta := TouchArea {
                         pointer-event(e) => {
                             if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
@@ -1581,11 +1638,48 @@ component LocalPane inherits Rectangle {
                             }
                         }
                     }
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 12px;
+                        spacing: 4px;
+                        FileSortHeader { title: @tr("名称"); active: LocalG.sort-key == "name"; descending: LocalG.sort-desc; horizontal-stretch: 1; disabled: LocalG.loading; clicked => { root.sort-by("name"); } }
+                        FileSortHeader { title: @tr("大小"); active: LocalG.sort-key == "size"; descending: LocalG.sort-desc; width: 68px; disabled: LocalG.loading; clicked => { root.sort-by("size"); } }
+                        FileSortHeader { title: @tr("修改时间"); active: LocalG.sort-key == "mtime"; descending: LocalG.sort-desc; width: 110px; disabled: LocalG.loading; clicked => { root.sort-by("mtime"); } }
+                        Rectangle { width: 30px; }
+                    }
                 }
                 Rectangle {
                     vertical-stretch: 1;
-                    ListView {
+                    local-keys := FocusScope {
+                        width: 0px;
+                        height: 0px;
+                        enabled: !LocalG.loading && LocalG.entries.length > 0;
+                        key-pressed(e) => {
+                            if (e.text == Key.UpArrow || e.text == Key.DownArrow) {
+                                LocalG.sel = LocalG.sel < 0 ? 0 : max(0, min(LocalG.entries.length - 1, LocalG.sel + (e.text == Key.UpArrow ? -1 : 1)));
+                                    if (LocalG.sel + 1) * 38px > local-list.height - local-list.viewport-y {
+                                    local-list.viewport-y = min(0px, local-list.height - (LocalG.sel + 1) * 38px);
+                                } else if LocalG.sel * 38px < -local-list.viewport-y {
+                                    local-list.viewport-y = -LocalG.sel * 38px;
+                                }
+                                return accept;
+                            }
+                            if LocalG.sel >= 0 && e.text == Key.Return {
+                                root.open-row(LocalG.sel);
+                                return accept;
+                            }
+                            if LocalG.sel >= 0 && LocalG.multi && e.text == Key.Space {
+                                root.check-row(LocalG.sel, e.modifiers.shift);
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                    local-list := ListView {
+                        accessible-label: @tr("本机文件列表");
                         for row[i] in LocalG.entries : Rectangle {
+                            border-width: local-keys.has-focus && LocalG.sel == i ? 2px : 0px;
+                            border-color: ThemeG.accent;
                             height: 38px;
                             background: (LocalG.multi && LocalG.checked[i]) ? ThemeG.accent-soft : (LocalG.sel == i ? ThemeG.accent-soft : (lta.has-hover ? ThemeG.hover : transparent));
                             // 多选勾选框：只做视觉，真正的状态在 LocalG.checked
@@ -1611,7 +1705,7 @@ component LocalPane inherits Rectangle {
                             }
                             Text {
                                 x: root.lead;
-                                width: parent.width - root.lead - 100px;
+                                width: max(0px, parent.width - root.lead - 222px);
                                 height: parent.height;
                                 text: row.name;
                                 font-size: 13px;
@@ -1620,7 +1714,7 @@ component LocalPane inherits Rectangle {
                                 overflow: elide;
                             }
                             Text {
-                                x: parent.width - 106px;
+                                x: parent.width - 220px;
                                 width: 62px;
                                 height: parent.height;
                                 text: row.is-dir ? "—" : row.size;
@@ -1628,6 +1722,16 @@ component LocalPane inherits Rectangle {
                                 color: ThemeG.text-dim;
                                 horizontal-alignment: right;
                                 vertical-alignment: center;
+                            }
+                            Text {
+                                x: parent.width - 148px;
+                                width: 108px;
+                                height: parent.height;
+                                text: row.mtime;
+                                font-size: 12px;
+                                color: ThemeG.text-dim;
+                                vertical-alignment: center;
+                                overflow: elide;
                             }
                             Rectangle {
                                 y: parent.height - 1px;
@@ -1653,12 +1757,11 @@ component LocalPane inherits Rectangle {
                                 data: root.make-transfer("local:" + i);
                                 lta := TouchArea {
                                     mouse-cursor: pointer;
+                                    enabled: !LocalG.loading;
                                     clicked => {
-                                        if (LocalG.multi) {
-                                            root.check-row(i, root.last-shift);
-                                        } else {
-                                            LocalG.sel = i;
-                                        }
+                                        local-keys.focus();
+                                        LocalG.sel = i;
+                                        if LocalG.multi { root.check-row(i, root.last-shift); }
                                     }
                                     double-clicked => {
                                         if (!LocalG.multi) { root.open-row(i); }
@@ -2002,30 +2105,74 @@ component FilesView inherits Rectangle {
     property <bool> sub-left: false;
     /// 排序面板宽度（SortSubmenu 固定 168px，卡片 190px）
     property <length> sub-w: 168px;
+    private property <bool> can-operate: DashboardG.running && FilesG.listed && !FilesG.loading && !FilesG.busy;
+    private property <int> batch-revision: -1;
+    private property <int> batch-count: 0;
+    private property <bool> valid-target: root.can-operate && FilesG.op-revision == FilesG.revision && root.op-idx >= 0;
+
+    function show-actions(index: int, ax: length, ay: length) {
+        if root.can-operate && index >= 0 && index < FilesG.entries.length {
+            FilesG.sel = index;
+            root.op-idx = index;
+            root.op-name = FilesG.entries[index].name;
+            root.op-is-dir = FilesG.entries[index].is-dir;
+            FilesG.rename-name = root.op-name;
+            FilesG.op-revision = FilesG.revision;
+            root.menu-ax = max(0px, min(ax, root.width - 190px));
+            root.menu-ay = max(0px, min(ay, root.height - 265px));
+            ctx.show();
+            first-action.focus();
+        }
+    }
+
     VerticalLayout {
-        padding: 24px;
-        spacing: 12px;
+        padding: 16px;
+        spacing: 8px;
         HorizontalLayout {
             spacing: 8px;
             height: 36px;
             ComboBox {
                 accessible-label: @tr("远程存储");
-                width: 220px;
+                enabled: DashboardG.running && !FilesG.busy;
+                horizontal-stretch: 1;
+                min-width: 120px;
+                preferred-width: 200px;
                 model: FilesG.remotes;
                 current-index <=> FilesG.remote-idx;
-                changed current-index => {
+                selected(t) => {
                     FilesG.path = "";
+                    FilesG.listed = false;
+                    FilesG.list-error = false;
+                    FilesG.entries = [];
+                    FilesG.checked = [];
+                    FilesG.checked-count = 0;
+                    FilesG.anchor = -1;
+                    FilesG.sel = -1;
+                    FilesG.op-revision = -1;
+                    FilesG.revision += 1;
+                    FilesG.crumbs = [];
+                    FilesG.crumb-all = [];
+                    FilesG.crumb-hidden = [];
+                    FilesG.move-seq += 1;
+                    LocalG.up-seq += 1;
+                    root.path-edit = false;
                     root.refresh();
                 }
             }
-            // 远程名右侧：上传按钮（资源管理器选文件 → 传到当前目录）
             PillBtn {
                 label: @tr("上传文件");
-                disabled: FilesG.busy;
+                compact: true;
+                primary: true;
+                disabled: !root.can-operate;
                 clicked => { root.upload-pick(); }
             }
-            Rectangle { width: 4px; }
-            IconBtn { label: "\u{E74A}"; a11y-label: @tr("返回上一级"); clicked => { root.go-up(); } }
+            PillBtn { label: @tr("新建文件夹"); compact: true; disabled: !root.can-operate; clicked => { root.mkdir(); } }
+            if !FilesG.multi : PillBtn { label: @tr("多选"); compact: true; disabled: !root.can-operate; clicked => { root.multi-toggle(); } }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            height: 32px;
+            IconBtn { label: "\u{E74A}"; a11y-label: @tr("返回上一级"); clicked => { if DashboardG.running && !FilesG.loading && FilesG.path != "" { root.go-up(); } } }
             // 路径面包屑：每一级可点，点击退回该级（像资源管理器）。
             // 宽度不够时由 Rust 侧按估算文字宽度把左侧祖先折叠成「…」，
             // 最右的当前目录始终保留；点「…」列出被折叠的祖先。
@@ -2051,36 +2198,19 @@ component FilesView inherits Rectangle {
                     alignment: start;
                     for c[i] in FilesG.crumbs : HorizontalLayout {
                         spacing: 2px;
-                        if c.is-ellipsis : ell-ta := TouchArea {
-                            width: ell-text.preferred-width + 10px;
-                            mouse-cursor: pointer;
+                        if c.is-ellipsis : FileCrumb {
+                            label: c.name;
+                            action-label: @tr("显示上级目录");
                             clicked => {
-                                // 弹出被折叠的祖先列表，定位到「…」下方
                                 root.menu-ax = Math.max(0px, Math.min(self.absolute-position.x - root.absolute-position.x, root.width - 230px));
                                 root.menu-ay = self.absolute-position.y - root.absolute-position.y + self.height;
                                 cpm.show();
                             }
-                            ell-text := Text {
-                                x: 5px;
-                                height: parent.height;
-                                text: c.name;
-                                font-size: 13px;
-                                color: ell-ta.has-hover ? ThemeG.accent : ThemeG.text-dim;
-                                vertical-alignment: center;
-                            }
                         }
-                        if !c.is-ellipsis : crumb-ta := TouchArea {
-                            width: crumb-text.preferred-width + 8px;
-                            mouse-cursor: pointer;
-                            clicked => { root.crumb-nav(c.path); }
-                            crumb-text := Text {
-                                x: 4px;
-                                height: parent.height;
-                                text: c.name;
-                                font-size: 13px;
-                                color: crumb-ta.has-hover ? ThemeG.accent : (c.is-current ? ThemeG.text : ThemeG.text-dim);
-                                vertical-alignment: center;
-                            }
+                        if !c.is-ellipsis : FileCrumb {
+                            label: c.name;
+                            current: c.is-current;
+                            clicked => { if !c.is-current { root.crumb-nav(c.path); } }
                         }
                         if i < FilesG.crumbs.length - 1 : Text {
                             text: "/";
@@ -2139,12 +2269,24 @@ component FilesView inherits Rectangle {
                     root.path-edit = !root.path-edit;
                 }
             }
-            // 让路径框吃满中间剩余宽度（唯一 stretch 项，宽度不随面包屑内容变化）
-            Rectangle { horizontal-stretch: 0; }
-            // 多选入口；进入后动作按钮出现在下面单独一行（宽度不够时不至于挤爆工具条）
-            if !FilesG.multi : PillBtn { label: @tr("多选"); clicked => { root.multi-toggle(); } }
-            PillBtn { label: @tr("新建文件夹"); clicked => { root.mkdir(); } }
+            PillBtn {
+                label: @tr("操作");
+                compact: true;
+                disabled: !root.can-operate || FilesG.sel < 0;
+                clicked => { root.show-actions(FilesG.sel, self.absolute-position.x - root.absolute-position.x, self.absolute-position.y - root.absolute-position.y + self.height); }
+            }
             IconBtn { label: "\u{E72C}"; a11y-label: @tr("刷新"); clicked => { root.refresh(); } }
+        }
+        FieldLabel {
+            text: !DashboardG.running ? (FilesG.listed ? @tr("已断开（显示的是上次快照）") : @tr("未连接 rclone"))
+                : FilesG.loading ? @tr("加载中…")
+                : FilesG.busy ? @tr("处理中…")
+                : FilesG.list-error ? @tr("无法读取目录，请重试")
+                : FilesG.remotes.length == 0 ? @tr("没有远程存储")
+                : !FilesG.listed ? @tr("目录尚未加载")
+                : FilesG.entries.length == 0 ? @tr("此文件夹为空")
+                : @tr("共 {} 项", FilesG.entries.length);
+            overflow: elide;
         }
         // 多选动作条：只在多选模式出现，独占一行，宽度不参与主工具条的挤压计算
         if FilesG.multi : Rectangle {
@@ -2167,15 +2309,19 @@ component FilesView inherits Rectangle {
                 PillBtn {
                     label: @tr("下载到本机");
                     compact: true;
-                    disabled: FilesG.busy;
+                    disabled: !root.can-operate || FilesG.checked-count == 0;
                     clicked => { root.download-many(); }
                 }
                 PillBtn {
                     label: @tr("删除");
                     compact: true;
                     danger: true;
-                    disabled: FilesG.busy || FilesG.checked-count == 0;
-                    clicked => { delmp.show(); }
+                    disabled: !root.can-operate || FilesG.checked-count == 0;
+                    clicked => {
+                        root.batch-revision = FilesG.revision;
+                        root.batch-count = FilesG.checked-count;
+                        delmp.show();
+                    }
                 }
                 PillBtn { label: @tr("退出多选"); compact: true; clicked => { root.multi-toggle(); } }
             }
@@ -2200,21 +2346,47 @@ component FilesView inherits Rectangle {
                         }
                     }
                     HorizontalLayout {
-                        padding-left: 14px;
+                        padding-left: 8px;
                         padding-right: 14px;
-                        Rectangle {
-                            horizontal-stretch: 1;
-                            Text { text: @tr("名称"); font-size: 12px; color: ThemeG.text-dim; vertical-alignment: center; }
-                        }
-                        Text { text: @tr("大小"); font-size: 12px; color: ThemeG.text-dim; width: 100px; vertical-alignment: center; }
-                        Text { text: @tr("修改时间"); font-size: 12px; color: ThemeG.text-dim; width: 170px; vertical-alignment: center; }
+                        spacing: 4px;
+                        FileSortHeader { title: @tr("名称"); active: FilesG.sort-key == "name"; descending: FilesG.sort-desc; horizontal-stretch: 1; disabled: !root.can-operate; clicked => { root.sort-by("name"); } }
+                        FileSortHeader { title: @tr("大小"); active: FilesG.sort-key == "size"; descending: FilesG.sort-desc; width: 86px; disabled: !root.can-operate; clicked => { root.sort-by("size"); } }
+                        FileSortHeader { title: @tr("修改时间"); active: FilesG.sort-key == "mtime"; descending: FilesG.sort-desc; width: 132px; disabled: !root.can-operate; clicked => { root.sort-by("mtime"); } }
                     }
                 }
                 Rectangle {
                     vertical-stretch: 1;
-                    ListView {
+                        key-nav := FocusScope {
+                            width: 0px;
+                            height: 0px;
+                            enabled: root.can-operate && FilesG.entries.length > 0;
+                            key-pressed(e) => {
+                                if (e.text == Key.UpArrow || e.text == Key.DownArrow) {
+                                    FilesG.sel = FilesG.sel < 0 ? 0 : max(0, min(FilesG.entries.length - 1, FilesG.sel + (e.text == Key.UpArrow ? -1 : 1)));
+                                    if (FilesG.sel + 1) * 38px > remote-list.height - remote-list.viewport-y {
+                                        remote-list.viewport-y = remote-list.height - (FilesG.sel + 1) * 38px;
+                                    } else if FilesG.sel * 38px < -remote-list.viewport-y {
+                                        remote-list.viewport-y = -FilesG.sel * 38px;
+                                    }
+                                    return accept;
+                                }
+                                if FilesG.sel >= 0 && e.text == Key.Return {
+                                    root.open-row(FilesG.sel);
+                                    return accept;
+                                }
+                                if FilesG.sel >= 0 && FilesG.multi && e.text == Key.Space {
+                                    root.check-row(FilesG.sel, e.modifiers.shift);
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+                    remote-list := ListView {
+                        accessible-label: @tr("远程文件列表");
                         for row[i] in FilesG.entries : Rectangle {
                             height: 38px;
+                            border-width: key-nav.has-focus && FilesG.sel == i ? 2px : 0px;
+                            border-color: ThemeG.accent;
                             background: (FilesG.multi && FilesG.checked[i]) ? ThemeG.accent-soft : (FilesG.sel == i ? ThemeG.accent-soft : (ta.has-hover ? ThemeG.hover : transparent));
                             // 多选模式：左侧勾选框（MDL2 E739 空框 / E73A 勾选）
                             if FilesG.multi : Text {
@@ -2278,30 +2450,20 @@ component FilesView inherits Rectangle {
                                 data: root.make-transfer("remote:" + i);
                                 ta := TouchArea {
                                     mouse-cursor: pointer;
+                                    enabled: root.can-operate;
                                     clicked => {
-                                        if (FilesG.multi) {
-                                            // 多选模式：单击切换勾选（shift 做范围选择）
-                                            root.check-row(i, root.last-shift);
-                                        } else {
-                                            FilesG.sel = i;
-                                            FilesG.rename-name = row.name;
-                                        }
+                                        key-nav.focus();
+                                        FilesG.sel = i;
+                                        if FilesG.multi { root.check-row(i, root.last-shift); }
                                     }
-                                    double-clicked => { root.open-row(i); }
+                                    double-clicked => { if !FilesG.multi { root.open-row(i); } }
                                     pointer-event(e) => {
                                         // 记下修饰键：clicked 回调本身不带修饰键信息
                                         if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.down) {
                                             root.last-shift = e.modifiers.shift;
                                         }
                                         if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
-                                            FilesG.sel = i;
-                                            FilesG.rename-name = row.name;
-                                            root.op-idx = i;
-                                            root.op-name = row.name;
-                                            root.op-is-dir = row.is-dir;
-                                            root.menu-ax = Math.max(0px, Math.min(self.absolute-position.x + self.mouse-x - root.absolute-position.x, root.width - 190px));
-                                            root.menu-ay = Math.min(self.absolute-position.y + self.mouse-y - root.absolute-position.y, 120px);
-                                            ctx.show();
+                                            root.show-actions(i, self.absolute-position.x + self.mouse-x - root.absolute-position.x, self.absolute-position.y + self.mouse-y - root.absolute-position.y);
                                         }
                                     }
                                 }
@@ -2345,13 +2507,8 @@ component FilesView inherits Rectangle {
                     // 加载遮罩：目录请求期间禁用文件点击 + spinner，防止拼出不存在的路径
                     if FilesG.loading : Rectangle {
                         background: #80808033;
-                        block := TouchArea { }
-                        HorizontalLayout {
-                            alignment: center;
-                            spacing: 8px;
-                            Spinner { running: true; }
-                            Text { text: @tr("加载中…"); font-size: 12px; color: ThemeG.text; vertical-alignment: center; }
-                        }
+                        // The toolbar already reports loading in text; keep the overlay static.
+                        TouchArea { }
                     }
                 }
             }
@@ -2385,21 +2542,24 @@ component FilesView inherits Rectangle {
             VerticalLayout {
                 padding: 4px;
                 spacing: 2px;
-                MenuItemBtn {
+                first-action := MenuItemBtn {
                     glyph: "\u{E896}";
                     label: @tr("下载到当前本地目录");
-                    clicked => { ctx.close(); root.download-here(); }
+                    clicked => { ctx.close(); if root.valid-target { root.download-here(); } }
                 }
                 MenuItemBtn {
                     glyph: "\u{E896}";
                     label: @tr("下载到…");
-                    clicked => { ctx.close(); root.download-row(root.op-idx); }
+                    clicked => { ctx.close(); if root.valid-target { root.download-row(root.op-idx); } }
                 }
                 MenuItemBtn {
                     glyph: "\u{E8B7}";
                     label: root.op-is-dir ? @tr("移动文件夹…") : @tr("移动文件…");
                     clicked => {
                         ctx.close();
+                        if !root.valid-target { return; }
+                        FilesG.move-dirs = [];
+                        FilesG.move-ready = false;
                         FilesG.move-name = root.op-name;
                         FilesG.move-is-dir = root.op-is-dir;
                         FilesG.move-path = FilesG.path;
@@ -2412,23 +2572,23 @@ component FilesView inherits Rectangle {
                 MenuItemBtn {
                     glyph: "\u{E8AC}";
                     label: @tr("重命名");
-                    clicked => { ctx.close(); rnp.show(); }
+                    clicked => { ctx.close(); if root.valid-target { rnp.show(); rename-input.focus(); } }
                 }
                 MenuItemBtn {
                     glyph: "\u{E8C8}";
                     label: @tr("复制一份");
-                    clicked => { ctx.close(); root.copy-row(root.op-idx); }
+                    clicked => { ctx.close(); if root.valid-target { root.copy-row(root.op-idx); } }
                 }
                 if !root.op-is-dir : MenuItemBtn {
                     glyph: "\u{E71B}";
                     label: @tr("复制直链");
-                    clicked => { ctx.close(); root.copy-link(root.op-idx); }
+                    clicked => { ctx.close(); if root.valid-target { root.copy-link(root.op-idx); } }
                 }
                 MenuItemBtn {
                     glyph: "\u{E74D}";
                     label: @tr("删除");
                     danger: true;
-                    clicked => { ctx.close(); delp.show(); }
+                    clicked => { ctx.close(); if root.valid-target { delp.show(); } }
                 }
             }
         }
@@ -2476,13 +2636,13 @@ component FilesView inherits Rectangle {
                 FieldLabel { text: @tr("重命名 {}", root.op-name); }
                 HorizontalLayout {
                     spacing: 8px;
-                    LineEdit {
+                    rename-input := LineEdit {
                         accessible-label: @tr("新名称");
-                        width: 240px;
+                        width: 190px;
                         text <=> FilesG.rename-name;
-                        accepted(t) => { rnp.close(); root.rename-row(root.op-idx); }
+                        accepted(t) => { rnp.close(); if root.valid-target { root.rename-row(root.op-idx); } }
                     }
-                    PillBtn { label: @tr("确定"); primary: true; clicked => { rnp.close(); root.rename-row(root.op-idx); } }
+                    PillBtn { label: @tr("确定"); primary: true; disabled: !root.valid-target; clicked => { rnp.close(); root.rename-row(root.op-idx); } }
                     PillBtn { label: @tr("取消"); clicked => { rnp.close(); } }
                 }
             }
@@ -2588,7 +2748,7 @@ component FilesView inherits Rectangle {
                     PillBtn {
                         label: @tr("移动到此处");
                         primary: true;
-                        disabled: FilesG.move-busy;
+                        disabled: FilesG.move-busy || !FilesG.move-ready || !root.valid-target;
                         clicked => { mvp.close(); root.move-confirm(); }
                     }
                 }
@@ -2601,7 +2761,7 @@ component FilesView inherits Rectangle {
         msg: root.op-is-dir ? @tr("确认删除 {}（文件夹将整体删除）？", root.op-name) : @tr("确认删除 {}？", root.op-name);
         x: root.menu-ax;
         y: root.menu-ay;
-        confirmed => { root.del-row(root.op-idx); }
+        confirmed => { if root.valid-target { root.del-row(root.op-idx); } }
     }
     // 空白处/表头右键菜单：刷新 / 排序（子菜单：名称、大小、修改时间）/ 上传
     //
@@ -2699,10 +2859,14 @@ component FilesView inherits Rectangle {
     // 批量删除确认（多选模式）
     delmp := ConfirmPop {
         title: @tr("删除");
-        msg: @tr("确认删除选中的 {} 项？（文件夹将整体删除）", FilesG.checked-count);
+        msg: @tr("确认删除选中的 {} 项？（文件夹将整体删除）", root.batch-count);
         x: Math.max(0px, (root.width - 360px) / 2);
         y: 120px;
-        confirmed => { root.del-many(); }
+        confirmed => {
+            if root.can-operate && root.batch-revision == FilesG.revision && root.batch-count == FilesG.checked-count {
+                root.del-many();
+            }
+        }
     }
 }
 
@@ -6327,6 +6491,16 @@ export component MainWindow inherits Window {
 
     callback refresh-dashboard();
     callback nav-select(int);
+    private property <bool> files-active: NavG.idx == 1;
+    changed files-active => {
+        if !root.files-active {
+            FilesG.seq += 1;
+            FilesG.loading = false;
+            FilesG.op-revision = -1;
+            FilesG.move-seq += 1;
+            LocalG.up-seq += 1;
+        }
+    }
     callback files-refresh();
     callback files-open(int);
     callback files-up();
@@ -6710,7 +6884,7 @@ export component MainWindow inherits Window {
                 // 文件页 = 双栏：左「本机」右「远程」（请求 ⑧）
                 if NavG.idx == 1 : HorizontalLayout {
                     LocalPane {
-                        width: 400px;
+                        width: max(320px, min(400px, parent.width * 0.42));
                         refresh => { root.local-refresh(); }
                         open-row(i) => { root.local-open(i); }
                         go-up => { root.local-up(); }

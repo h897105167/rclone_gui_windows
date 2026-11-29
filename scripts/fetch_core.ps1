@@ -432,10 +432,10 @@ try {
         if ($versionExit -ne 0) {
             Fail "rclone.exe version 退出码 $versionExit：$versionOutput"
         }
-        # 比对完整版本串而不是 version 字段本身：增强版报的是 "rclone v1.76.0-extra"，
-        # 拿 "v1.76.0" 去 match 会连原版 exe 一起放过。
-        if (($versionOutput -join "`n") -notmatch [regex]::Escape($versionExpect)) {
-            Fail "rclone.exe 报告的版本里没有 '$versionExpect'：$($versionOutput -join ' ')。这个 exe 不是 $sourceKey 来源的内核。"
+        # 比对第一行的完整版本，原版的版本串是增强版第一行的前缀。
+        $firstLine = ([string](@($versionOutput)[0])).Trim()
+        if ($firstLine -cne $versionExpect) {
+            Fail "rclone.exe 第一行版本应为 '$versionExpect'，实际为 '$firstLine'。这个 exe 不是 $sourceKey 来源的内核。"
         }
         Write-Step "版本确认：$versionExpect"
     } else {

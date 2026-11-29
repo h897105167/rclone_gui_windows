@@ -80,7 +80,7 @@ RCGUI 是给 Windows 用的 rclone 图形前端。技术选择只有一条硬约
 
 ### 3.2 Core Manager 层 — `已有实现，未发布`
 
-现在：内核管理在 `crates/app/src/core.rs`。`resolve(custom, exe_dir, data_dir)` 决定用哪个可执行文件——自定义路径优先，其次是 exe 同级与数据目录里较新的那个，最后才查 PATH；`Core` 负责启动、健康检查与唯一一次有序关闭；`install_from_zip()` 从官方包安装内核，`guard_target_dir()` 拒绝把它装到不该装的地方。`crates/rclone/src/proc.rs` 只剩 `attach`（连一个已存在的端点）和 `discover_exe`（找 `rclone.exe`），它带着守卫测试 `crate_has_no_process_spawning`，断言这个 crate 自己不创建进程；托管内核不在那里落地，那个测试也不会因为这次改动被删。
+现在：内核管理在 `crates/app/src/core.rs`。自定义路径始终优先；自动查找区分下载渠道、数据目录中已安装的内核以及随包内核，不用上次连接的版本冒充已安装来源。`Core` 负责启动、健康检查与唯一一次有序关闭；`install_from_zip()` 从已校验的包安装内核，`guard_target_dir()` 拒绝把它装到不该放的地方。`crates/rclone/src/proc.rs` 的探测与连接辅助不创建进程，`crate_has_no_process_spawning` 保留这项约束。
 
 这些代码在 HEAD 里，没有随任何版本发布过。0.3.0 的实现按下面的状态机组织，几条规则是验收时要逐条对照的清单，而不是已经验收过的结论：
 
@@ -156,6 +156,7 @@ Services 的共同约束：
 | 缓存对象 | 位置 | 失效条件 | 注意 |
 |---|---|---|---|
 | RC 状态快照（远程/挂载/服务） | 内存 | 显式刷新、重连、窗口复原 | 断开后**保留**并标"陈旧"，不清空 |
+| `config/providers` 后端注册表 | 当前已握手会话的内存 | 断开、重连或换内核 | 不拿跨会话的磁盘旧表来新建远程；内核未连接时没有可用的原生类型 |
 | 插件包 | `crates/app/assets/plugins`（构建期）/ `%APPDATA%\RCGUI\plugins`（运行期） | `.fetched.json` 里 tag 或 sha256 变化 | 替换用临时目录 + 原子改名 |
 | 插件索引（store） | 当前维护状态的内存快照 | 用户刷新 | 不是持久离线商店；安装包仍按清单 sha256 校验 |
 | 图标/缩略图 | 内存 LRU | 容量上限 | 不落盘，避免把远程内容写进本地缓存目录 |

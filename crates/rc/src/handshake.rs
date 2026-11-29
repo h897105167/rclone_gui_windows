@@ -209,6 +209,7 @@ impl Handshake {
         match client.noopauth().await {
             Ok(_) => {}
             Err(e) if e.is_auth_not_configured() => auth_unset = true,
+            Err(e) if e.kind == crate::RcErrorKind::Auth => return Err(e),
             // 老版本没有 rc/noopauth：探测不了，不能当成「没配鉴权」（否则会把好实例判死）
             Err(e) if e.is_unsupported() => {}
             Err(e) => hs

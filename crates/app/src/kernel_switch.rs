@@ -13,290 +13,269 @@
 //!    跑着的什么都没有」这种状态。
 //! 3. 退回去之后要把旧内核**重新起起来**。旧配置是对的，就是那一轮没跑而已。
 
-/// 换内核之前的配置快照。
+/// 换内核之前的配置快照。只还原切换会修改的设置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
-    /// `core.mode`，`"managed"` 或 `"external"`
     pub mode: String,
-    /// `core.path`，空串表示交给程序去找
     pub path: String,
+    pub kept_paths: Vec<String>,
 }
 
-/// 一次换内核的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// 新内核起来了，而且握手成功
+    /// 新内核已启动并握手成功。
     Connected,
-    /// 新内核没成，旧的已经退回去并重新连上
-    KeptOld,
-    /// 新旧都没起来：现在是「内核不在」的状态，附带最后一次失败的原因
+    /// 切换失败，旧连接恢复；附带失败原因（包括配置回写错误）。
+    KeptOld(String),
+    /// 切换失败，未恢复旧连接。
     Degraded(String),
 }
 
-/// 换内核要动手的那几件事。实现方负责真实的进程与配置文件。
 #[async_trait::async_trait]
 pub trait Backend: Send {
-    /// 停掉我们自己拉起来的内核。没有在跑就什么都不做。
-    fn stop(&mut self);
-
-    /// 现在有没有我们自己拉起来的内核在跑。
+    /// 只停止已有的自家子进程，并使它的连接状态失效。
+    async fn stop(&mut self);
     fn running(&mut self) -> bool;
-
-    /// 把「用哪个内核」写进配置。写盘失败要如实返回错误。
     async fn commit(&mut self, path: &str) -> Result<(), String>;
-
-    /// 按当前配置启动一次，返回启动说明（这句话**不参与**成败判断）。
-    async fn start(&mut self) -> String;
-
-    /// 启动之后，内核进程在不在。
-    fn alive(&mut self) -> bool;
-
-    /// 握手成不成。`alive()` 为假时不会被调用。
-    async fn live(&mut self) -> bool;
-
-    /// 退回旧配置。
+    /// 启动候选并握手；失败时返回原因，不负责回滚。
+    async fn start_candidate(&mut self) -> Result<(), String>;
     async fn restore(&mut self, before: Snapshot) -> Result<(), String>;
+    /// 恢复切换前的连接；原来没连接时不得凭空启动旧内核。
+    async fn recover(&mut self) -> bool;
 }
 
-/// 按顺序换一次内核，返回最终该跟用户说什么。
-///
-/// `want` 是用户选中的内核路径；空串表示「交回托管、由程序自己找」。
 pub async fn run(backend: &mut dyn Backend, before: Snapshot, want: &str) -> Verdict {
-    let was_running = backend.running();
-    if was_running {
-        backend.stop();
+    if backend.running() {
+        backend.stop().await;
     }
+    let reason = match backend.commit(want).await {
+        Err(e) => format!("保存内核设置失败：{e}"),
+        Ok(()) => match backend.start_candidate().await {
+            Ok(()) => return Verdict::Connected,
+            Err(e) => {
+                // TCP 就绪不等于 RC 握手成功。候选可能还在运行，必须先清理它。
+                backend.stop().await;
+                e
+            }
+        },
+    };
 
-    if let Err(e) = backend.commit(want).await {
-        // 配置都没写下去：把内存里的旧值放回去，旧内核按旧配置重新起。
-        let restored = backend.restore(before.clone()).await;
-        if was_running {
-            backend.start().await;
-        }
-        return Verdict::Degraded(match restored {
-            Ok(()) => format!("保存内核设置失败：{e}"),
-            Err(again) => format!("保存内核设置失败：{e}；退回旧设置也失败：{again}"),
-        });
-    }
-
-    backend.start().await;
-    if backend.alive() && backend.live().await {
-        return Verdict::Connected;
-    }
-
-    // 新内核没成。退回旧配置再起一次——这一步是「失败时保留一个能用的状态」的全部内容。
-    let restore_error = backend.restore(before).await.err();
-    backend.start().await;
-    let back = backend.alive() && backend.live().await;
-    match (back, restore_error) {
-        (true, None) => Verdict::KeptOld,
-        (true, Some(e)) => Verdict::KeptOld.with_note(e),
-        (false, None) => Verdict::Degraded("新内核没起来，旧内核也没能恢复".to_string()),
-        (false, Some(e)) => Verdict::Degraded(format!("新内核没起来，旧内核也没能恢复：{e}")),
-    }
-}
-
-impl Verdict {
-    /// 旧内核回来了、但配置没退干净：仍然算「退回去了」，只是要把这件事说出来。
-    fn with_note(self, note: String) -> Self {
-        match self {
-            Verdict::KeptOld => Verdict::Degraded(format!(
-                "旧内核已经重新连上，但配置没退回原样：{note}。请再点一次「保存」。"
-            )),
-            other => other,
-        }
+    let reason = match backend.restore(before).await {
+        Ok(()) => reason,
+        Err(e) => format!("{reason}；退回旧设置也失败：{e}"),
+    };
+    if backend.recover().await {
+        Verdict::KeptOld(reason)
+    } else {
+        // 恢复握手也可能失败但留下子进程或其会话，需要同样的清理。
+        backend.stop().await;
+        Verdict::Degraded(reason)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
 
-    /// 记下调用顺序的假后端。
     struct Fake {
-        log: Arc<Mutex<Vec<String>>>,
-        was_running: bool,
-        commit_ok: bool,
-        /// 每次 `start()` 依次取一个值：true = 起来了且握手成功
-        starts: Vec<bool>,
-        alive: bool,
-        live: bool,
+        log: Vec<&'static str>,
+        running: bool,
+        had_owned: bool,
+        had_external: bool,
+        saves: bool,
+        candidate_alive: bool,
+        candidate_live: bool,
+        rollback_live: bool,
         restore_ok: bool,
     }
 
-    impl Fake {
-        fn new(was_running: bool, starts: Vec<bool>) -> Self {
+    impl Default for Fake {
+        fn default() -> Self {
             Self {
-                log: Arc::new(Mutex::new(Vec::new())),
-                was_running,
-                commit_ok: true,
-                starts,
-                alive: false,
-                live: false,
+                log: Vec::new(),
+                running: true,
+                had_owned: true,
+                had_external: false,
+                saves: true,
+                candidate_alive: true,
+                candidate_live: true,
+                rollback_live: true,
                 restore_ok: true,
             }
-        }
-
-        fn log(&self) -> Vec<String> {
-            self.log.lock().unwrap().clone()
         }
     }
 
     #[async_trait::async_trait]
     impl Backend for Fake {
-        fn stop(&mut self) {
-            self.log.lock().unwrap().push("stop".into());
-            self.alive = false;
+        async fn stop(&mut self) {
+            if self.running {
+                self.log.push("stop owned");
+                self.running = false;
+            }
         }
 
         fn running(&mut self) -> bool {
-            self.was_running
+            self.running
         }
 
-        async fn commit(&mut self, path: &str) -> Result<(), String> {
-            self.log.lock().unwrap().push(format!("commit:{path}"));
-            if self.commit_ok {
-                Ok(())
-            } else {
-                Err("磁盘满了".into())
-            }
+        async fn commit(&mut self, _path: &str) -> Result<(), String> {
+            self.log.push("commit");
+            self.saves.then_some(()).ok_or_else(|| "disk full".into())
         }
 
-        async fn start(&mut self) -> String {
-            self.log.lock().unwrap().push("start".into());
-            let ok = if self.starts.is_empty() {
-                false
-            } else {
-                self.starts.remove(0)
-            };
-            self.alive = ok;
-            self.live = ok;
-            String::new()
-        }
-
-        fn alive(&mut self) -> bool {
-            self.alive
-        }
-
-        async fn live(&mut self) -> bool {
-            self.live
+        async fn start_candidate(&mut self) -> Result<(), String> {
+            self.log.push("start candidate");
+            self.running = self.candidate_alive;
+            self.candidate_live
+                .then_some(())
+                .ok_or_else(|| "handshake failed".into())
         }
 
         async fn restore(&mut self, before: Snapshot) -> Result<(), String> {
-            self.log
-                .lock()
-                .unwrap()
-                .push(format!("restore:{}|{}", before.mode, before.path));
-            if self.restore_ok {
-                Ok(())
+            assert_eq!(before.kept_paths, vec!["old custom path".to_string()]);
+            self.log.push("restore config");
+            self.restore_ok
+                .then_some(())
+                .ok_or_else(|| "cannot save".into())
+        }
+
+        async fn recover(&mut self) -> bool {
+            assert!(
+                !self.running,
+                "must not start rollback with candidate still running"
+            );
+            if self.had_owned {
+                self.log.push("restart previous owned core");
+                self.running = true;
+                self.rollback_live
+            } else if self.had_external {
+                self.log.push("reconnect external");
+                self.rollback_live
             } else {
-                Err("写不进去".into())
+                false
             }
         }
     }
 
-    fn before() -> Snapshot {
+    fn before(mode: &str) -> Snapshot {
         Snapshot {
-            mode: "managed".into(),
-            path: String::new(),
+            mode: mode.into(),
+            path: "original".into(),
+            kept_paths: vec!["old custom path".into()],
         }
     }
 
-    /// 顺利的路：停旧的、写配置、起新的，一步不多。
     #[tokio::test]
-    async fn a_working_kernel_is_swapped_in_after_stopping_the_old_one() {
-        let mut f = Fake::new(true, vec![true]);
+    async fn successful_switch_keeps_the_connected_candidate() {
+        let mut f = Fake::default();
         assert_eq!(
-            run(&mut f, before(), "D:\\rclone\\rclone.exe").await,
+            run(&mut f, before("managed"), "new").await,
             Verdict::Connected
         );
-        assert_eq!(
-            f.log(),
-            vec!["stop", "commit:D:\\rclone\\rclone.exe", "start"],
-            "顺序错了就会出现「两个内核同时占着一个端口」或者「停了老的、新的没起」"
-        );
+        assert_eq!(f.log, ["stop owned", "commit", "start candidate"]);
+        assert!(f.running);
     }
 
-    /// 新内核起不来：要把旧配置退回去，并且真的把旧内核再起一次。
     #[tokio::test]
-    async fn a_dead_new_kernel_puts_the_old_one_back() {
-        let mut f = Fake::new(true, vec![false, true]);
-        assert_eq!(
-            run(&mut f, before(), "D:\\bad\\rclone.exe").await,
-            Verdict::KeptOld
-        );
-        assert_eq!(
-            f.log(),
-            vec![
-                "stop",
-                "commit:D:\\bad\\rclone.exe",
-                "start",
-                "restore:managed|",
-                "start"
-            ],
-            "旧内核必须被重新启动：只写回配置，用户看到的是「内核不见了」"
-        );
-    }
-
-    /// 配置压根写不下去：连新内核都不该起，直接退回旧状态。
-    #[tokio::test]
-    async fn a_config_that_will_not_save_never_starts_the_new_kernel() {
-        let mut f = Fake::new(true, vec![true]);
-        f.commit_ok = false;
-        match run(&mut f, before(), "D:\\x\\rclone.exe").await {
-            Verdict::Degraded(why) => assert!(why.contains("保存内核设置失败"), "{why}"),
-            other => panic!("写盘失败不该报成 {other:?}"),
-        }
-        assert_eq!(
-            f.log(),
-            vec![
-                "stop",
-                "commit:D:\\x\\rclone.exe",
-                "restore:managed|",
-                "start"
-            ],
-            "写盘失败的路径上不能出现「启动新内核」"
-        );
-    }
-
-    /// 新旧都起不来：如实报成「内核不在」，并带上原因。
-    #[tokio::test]
-    async fn when_neither_kernel_starts_the_verdict_says_so() {
-        let mut f = Fake::new(true, vec![false, false]);
-        match run(&mut f, before(), "").await {
-            Verdict::Degraded(why) => assert!(why.contains("旧内核也没能恢复"), "{why}"),
-            other => panic!("两个都没起来，不能报成 {other:?}"),
-        }
-    }
-
-    /// 本来就没在跑（用户刚打开程序）：失败了没有旧内核可恢复，不该凭空起一个。
-    #[tokio::test]
-    async fn nothing_running_means_nothing_to_restart() {
-        let mut f = Fake::new(false, vec![true, true]);
-        f.commit_ok = false;
+    async fn live_process_with_failed_handshake_is_stopped_before_rollback() {
+        let mut f = Fake {
+            candidate_live: false,
+            ..Fake::default()
+        };
         assert!(matches!(
-            run(&mut f, before(), "D:\\x\\rclone.exe").await,
-            Verdict::Degraded(_)
+            run(&mut f, before("managed"), "new").await,
+            Verdict::KeptOld(_)
         ));
         assert_eq!(
-            f.log(),
-            vec!["commit:D:\\x\\rclone.exe", "restore:managed|"],
-            "没在跑的时候不该出现 stop/start：那是凭空的副作用"
+            f.log,
+            [
+                "stop owned",
+                "commit",
+                "start candidate",
+                "stop owned",
+                "restore config",
+                "restart previous owned core",
+            ]
         );
     }
 
-    /// 旧内核回来了但配置没退干净：仍然报「退回去了」，同时要求用户再点一次保存。
     #[tokio::test]
-    async fn a_half_rollback_is_reported_rather_than_hidden() {
-        let mut f = Fake::new(true, vec![false, true]);
-        f.restore_ok = false;
-        match run(&mut f, before(), "D:\\bad\\rclone.exe").await {
-            Verdict::Degraded(why) => {
-                assert!(why.contains("旧内核已经重新连上"), "{why}");
-                assert!(why.contains("再点一次"), "{why}");
-            }
-            other => panic!("配置没退回原样，不能说成 {other:?}"),
-        }
+    async fn rollback_failure_stops_the_unusable_previous_child() {
+        let mut f = Fake {
+            candidate_alive: false,
+            candidate_live: false,
+            rollback_live: false,
+            ..Fake::default()
+        };
+        assert!(matches!(
+            run(&mut f, before("managed"), "new").await,
+            Verdict::Degraded(_)
+        ));
+        assert_eq!(f.log.last(), Some(&"stop owned"));
+        assert!(!f.running);
+    }
+
+    #[tokio::test]
+    async fn unsuccessful_save_does_not_start_candidate_and_reports_rollback_save_error() {
+        let mut f = Fake {
+            saves: false,
+            restore_ok: false,
+            ..Fake::default()
+        };
+        let Verdict::KeptOld(why) = run(&mut f, before("managed"), "new").await else {
+            panic!("the previous connection was restored");
+        };
+        assert!(why.contains("disk full") && why.contains("cannot save"));
+        assert_eq!(
+            f.log,
+            [
+                "stop owned",
+                "commit",
+                "restore config",
+                "restart previous owned core"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn external_rollback_only_stops_the_owned_candidate() {
+        let mut f = Fake {
+            running: false,
+            had_owned: false,
+            had_external: true,
+            candidate_live: false,
+            ..Fake::default()
+        };
+        assert!(matches!(
+            run(&mut f, before("external"), "new").await,
+            Verdict::KeptOld(_)
+        ));
+        assert_eq!(
+            f.log,
+            [
+                "commit",
+                "start candidate",
+                "stop owned",
+                "restore config",
+                "reconnect external"
+            ]
+        );
+        assert!(!f.running);
+    }
+
+    #[tokio::test]
+    async fn no_previous_session_means_no_rollback_start() {
+        let mut f = Fake {
+            running: false,
+            had_owned: false,
+            candidate_alive: false,
+            candidate_live: false,
+            ..Fake::default()
+        };
+        assert!(matches!(
+            run(&mut f, before("managed"), "new").await,
+            Verdict::Degraded(_)
+        ));
+        assert_eq!(f.log, ["commit", "start candidate", "restore config"]);
     }
 }

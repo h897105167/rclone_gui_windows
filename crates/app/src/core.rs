@@ -63,48 +63,25 @@ pub struct Located {
     pub source: Source,
 }
 
-/// 内核 exe 的查找顺序，以及"哪一个才算数"的规则。
-///
-/// 与任务书写的"打包目录 → 数据目录 core → 自定义 → PATH"有两处**有意的偏差**：
-///
-/// 1. 显式设置的 `core.path` 排在最前面。插件可能依赖官方 rclone 里没有的后端
-///    （例如 teldrive 要专门的 fork），随包官方 exe 若永远优先，用户指定的 fork
-///    就永远用不上。
-/// 2. 数据目录 `core/` 那份是**用户明确装过的**（`prefer_managed` 为真，见
-///    `crate::config::CoreCfg::has_managed_install`）时，它优先于随包那份，**不比
-///    版本号**。渠道（增强版 / 原版）是用户选的，选过之后重启、换便携包都不该被
-///    随包那份夺回去；而版本号高低根本代表不了渠道——`v1.77.0-extra` 的数字比
-///    `v1.76.0` 大，但用户要的是原版。
-///    唯一例外：那份跑不起来（被杀软清成空壳、下载被截断）时不硬用，回落到随包那份，
-///    由调用方把回落原因说出来——比"有内核却一直启动不了"好查得多。
-/// 3. 没有明确装过（老配置、第一次运行）时，两份都在就**比版本取新的**，数字部分
-///    相同时数据目录胜出（`v1.76.0-extra` 与 `v1.76.0` 这种同版本不同渠道）。
-///
-/// `custom` 非空但指向的 exe 不存在时返回 `Err`，**不静默回落到随包/PATH**：
-/// 用户明确指定了 fork，悄悄换成官方 exe 只会让依赖它的插件创建远程时失败，
-/// 那种"设置存了但不生效"的故障比直接报错难查得多。
-/// `prefer_managed` 为真表示数据目录里那份是用户明确装过/选过的（见文档第 2 条）。
+/// 自定义路径始终优先，失效也不静默改用别的内核。
+/// 自动查找优先用符合期望渠道的已校验安装、随包内核、旧版数据目录内核。
+/// 都不匹配时仍可使用探测成功的本地内核（随包优先）；最后才查 PATH。
 pub fn resolve(
-    custom: &str,
+    cfg: &crate::config::CoreCfg,
     exe_dir: &Path,
     data_dir: &Path,
-    prefer_managed: bool,
 ) -> Result<Option<Located>> {
-    resolve_with(custom, exe_dir, data_dir, prefer_managed, which)
+    resolve_with(cfg, exe_dir, data_dir, which)
 }
 
-/// 同 [`resolve`]，但最后一档 PATH 查找由调用方给。
-///
-/// 分开是为了测试：本机 PATH 里可能装着一个真 rclone，那样"什么都没找到"
-/// 这条断言永远不成立，而测试不该依赖开发机的 PATH。
-pub fn resolve_with(
-    custom: &str,
+/// 注入 PATH 查找，测试不依赖开发机上有没有 rclone。
+fn resolve_with(
+    cfg: &crate::config::CoreCfg,
     exe_dir: &Path,
     data_dir: &Path,
-    prefer_managed: bool,
     lookup: impl Fn(&str) -> Option<PathBuf>,
 ) -> Result<Option<Located>> {
-    let custom = custom.trim();
+    let custom = cfg.path.trim();
     if !custom.is_empty() {
         let p = PathBuf::from(custom);
         // 允许指向目录（拖进去一个文件夹），取其中的 rclone.exe
@@ -125,60 +102,52 @@ pub fn resolve_with(
 
     let beside = exe_dir.join("core").join(CORE_EXE);
     let data = data_core_exe(data_dir);
-    let beside_ok = beside.is_file();
-    let data_ok = data.is_file();
-
-    if beside_ok && data_ok {
-        let bv = probe_version(&beside).ok();
-        let dv = probe_version(&data).ok();
-        let pick_data = pick_data_core(bv.as_deref(), dv.as_deref(), prefer_managed);
-        return Ok(Some(if pick_data {
-            Located {
-                exe: data,
-                source: Source::DataDir,
-            }
-        } else {
-            Located {
-                exe: beside,
-                source: Source::BesideExe,
-            }
-        }));
-    }
-    if beside_ok {
-        return Ok(Some(Located {
-            exe: beside,
-            source: Source::BesideExe,
-        }));
-    }
-    if data_ok {
-        return Ok(Some(Located {
+    let bv = probe_version(&beside).ok();
+    let dv = probe_version(&data).ok();
+    let recorded = dv.as_ref().and_then(|_| cfg.recorded_flavor(&data));
+    // 旧配置的 last_version 可能来自外部端点或已停用的内核，不是明确选择。
+    let want = if cfg.flavor.trim().is_empty() {
+        recorded
+            .or_else(|| bv.as_deref().map(Flavor::of_version))
+            .or_else(|| dv.as_deref().map(Flavor::of_version))
+            .unwrap_or(Flavor::Extra)
+    } else {
+        cfg.normalized_flavor()
+    };
+    let source = select_local_core(bv.as_deref(), dv.as_deref(), want, recorded);
+    match source {
+        Some(Source::DataDir) => Ok(Some(Located {
             exe: data,
             source: Source::DataDir,
-        }));
+        })),
+        Some(Source::BesideExe) => Ok(Some(Located {
+            exe: beside,
+            source: Source::BesideExe,
+        })),
+        _ => Ok(lookup(CORE_EXE).map(|exe| Located {
+            exe,
+            source: Source::Path,
+        })),
     }
-    Ok(lookup(CORE_EXE).map(|p| Located {
-        exe: p,
-        source: Source::Path,
-    }))
 }
 
-/// 随包 `core/` 与数据目录 `core/` 都在时，用哪一个。
-///
-/// 参数是两个 exe 各自报出的版本号（探测失败为 `None`）。三条规则按顺序生效：
-///
-/// 1. `prefer_managed`（用户明确装过数据目录那份）且它探测成功 ⇒ 取数据目录，
-///    不比版本。渠道由用户选，随包那份版本再高也不替用户改主意。
-/// 2. 否则版本数字部分不同取新的；数字部分相同也取数据目录那份，因为同版本换渠道时
-///    版本号一模一样、只有文件内容变了，而下载/安装的落位处就是数据目录。
-/// 3. 探测失败的一侧不参与比较：跑不起来的 exe 版本号再高也用不上——数据目录那份
-///    损坏时就回落到随包，而不是硬用它。
-fn pick_data_core(beside: Option<&str>, data: Option<&str>, prefer_managed: bool) -> bool {
-    match (beside, data) {
-        (_, Some(_)) if prefer_managed => true,
-        (Some(b), Some(d)) => ver_key(d) >= ver_key(b),
-        (None, Some(_)) => true,
-        (Some(_), None) => false,
-        (None, None) => true, // 两个都跑不起来：选我们管理的那个，便于下次更新覆盖
+fn select_local_core(
+    beside: Option<&str>,
+    data: Option<&str>,
+    want: Flavor,
+    recorded: Option<Flavor>,
+) -> Option<Source> {
+    let data_flavor = data.map(|version| recorded.unwrap_or_else(|| Flavor::of_version(version)));
+    if data_flavor == Some(want) && recorded.is_some() {
+        Some(Source::DataDir)
+    } else if beside.map(Flavor::of_version) == Some(want) {
+        Some(Source::BesideExe)
+    } else if data_flavor == Some(want) {
+        Some(Source::DataDir)
+    } else if beside.is_some() {
+        Some(Source::BesideExe)
+    } else {
+        data.map(|_| Source::DataDir)
     }
 }
 
@@ -291,11 +260,10 @@ pub struct StartSpec {
 
 /// 运行中的内核句柄。
 ///
-/// 只保留启动子进程之后还需要的东西：句柄、pid、RC 端点与会话凭据。
-/// exe 路径和日志路径留在 [`StartSpec`] 里由调用方保存——放两份就会出现
-/// 两份不一致的可能，而报错时要引用的是启动时那一份。
+/// 保存实际的启动参数，切换失败时重启运行过的内核，而不是按期望渠道重新选择。
 pub struct Running {
     child: Child,
+    spec: StartSpec,
     pub pid: u32,
     pub port: u16,
     pub user: String,
@@ -427,6 +395,7 @@ impl Core {
                         Ok(()) => {
                             let running = Running {
                                 child,
+                                spec: spec.clone(),
                                 pid,
                                 port,
                                 user,
@@ -497,6 +466,13 @@ impl Core {
             return None;
         }
         Some((r.url(), r.user.clone(), r.pass.clone()))
+    }
+
+    /// 返回此程序拥有且仍在运行的子进程的启动参数。
+    pub fn running_spec(&self) -> Option<StartSpec> {
+        let mut g = self.inner.lock().unwrap();
+        let running = g.as_mut()?;
+        running.is_alive().then(|| running.spec.clone())
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -623,6 +599,9 @@ fn wait_ready(port: u16, timeout: Duration) -> Result<()> {
 /// 只用于「选了一个 exe，它到底能不能跑」这种确认，运行期版本一律走 RC
 /// 的 `core/version`。失败返回 Err 而不是空字符串，避免把"跑不起来"当成"版本未知"。
 pub fn probe_version(exe: &Path) -> Result<String> {
+    if !exe.is_file() {
+        bail!("找不到内核 {}", exe.display());
+    }
     let mut cmd = Command::new(exe);
     cmd.arg("version")
         .stdin(Stdio::null())
@@ -641,9 +620,7 @@ pub fn probe_version(exe: &Path) -> Result<String> {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let first = text.lines().next().unwrap_or("").trim().to_string();
-    if first.is_empty() {
-        bail!("{} version 没有输出", exe.display());
-    }
+    parse_version_line(&first).with_context(|| format!("{} 自报版本无效", exe.display()))?;
     Ok(first)
 }
 
@@ -753,6 +730,22 @@ pub fn sha256_hex(data: &[u8]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut hash = Sha256::new();
+    let mut buf = [0; 8192];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 // ---------------------------------------------------------------- 发行版渠道
@@ -893,14 +886,8 @@ pub fn needs_install(
     let Some(installed) = installed.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-    if newer_than(latest, installed) {
-        return true;
-    }
-    if newer_than(installed, latest) {
-        // 本机比发布方给的还新（自己编的、或渠道换了更旧的 tag）：不为了对齐而降级。
-        return false;
-    }
     recorded.unwrap_or_else(|| Flavor::of_version(installed)) != want
+        || newer_than(latest, installed)
 }
 
 /// GitHub API 要求带 `User-Agent`，否则 403；顺手把限流说清楚，别让人以为是网络坏了。
@@ -1062,13 +1049,39 @@ pub async fn release_info(flavor: Flavor) -> Result<ReleaseInfo> {
     }
 }
 
+/// 安装成功的产物：用校验过的发行包渠道和暂存 exe 的哈希绑定安装记录。
+#[derive(Debug)]
+pub struct InstalledCore {
+    pub exe: PathBuf,
+    pub version: String,
+    flavor: Flavor,
+    sha256: String,
+}
+
+impl InstalledCore {
+    pub fn flavor(&self) -> Flavor {
+        self.flavor
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+}
+
 /// 按查到的元数据下载、校验并安装。
 ///
-/// 校验失败时一个字节都不会落到 `target_dir`（先比哈希，再解压）；解压之后的
-/// 替换是原子的，详见 [`install_from_zip`]。
-pub async fn install_release(target_dir: &Path, info: &ReleaseInfo) -> Result<PathBuf> {
+/// 校验失败时一个字节都不会落到 `target_dir`（先比哈希，再解压）。
+pub async fn install_release(target_dir: &Path, info: &ReleaseInfo) -> Result<InstalledCore> {
     let bytes = fetch_bytes(&info.url, MAX_DOWNLOAD).await?;
-    let got = sha256_hex(&bytes);
+    install_verified_release(&bytes, target_dir, info)
+}
+
+fn install_verified_release(
+    bytes: &[u8],
+    target_dir: &Path,
+    info: &ReleaseInfo,
+) -> Result<InstalledCore> {
+    let got = sha256_hex(bytes);
     if !got.eq_ignore_ascii_case(&info.sha256) {
         bail!(
             "内核包校验失败：期望 {}，实际 {got}（下载可能被篡改或损坏）",
@@ -1081,14 +1094,11 @@ pub async fn install_release(target_dir: &Path, info: &ReleaseInfo) -> Result<Pa
         info.tag,
         bytes.len()
     ));
-    install_from_zip(&bytes, target_dir)
+    install_from_zip(bytes, target_dir, info.flavor)
 }
 
-/// 把内核 zip 解出来放到 `target_dir`。
-///
-/// 校验先于替换：新的 exe 先落在同目录的临时名上，确认能运行后才改名，
-/// 旧文件在改名失败时恢复。
-pub fn install_from_zip(zip: &[u8], target_dir: &Path) -> Result<PathBuf> {
+/// 把已校验的包解到暂存目录，确认 exe 能运行并计算哈希后才替换旧文件。
+fn install_from_zip(zip: &[u8], target_dir: &Path, flavor: Flavor) -> Result<InstalledCore> {
     std::fs::create_dir_all(target_dir)?;
     let stage = target_dir.join("stage-tmp");
     let _ = std::fs::remove_dir_all(&stage);
@@ -1098,6 +1108,7 @@ pub fn install_from_zip(zip: &[u8], target_dir: &Path) -> Result<PathBuf> {
     // 官方包是 rclone-vX.Y.Z-windows-amd64/rclone.exe，允许一层目录
     let exe = find_file_ci(&stage, CORE_EXE).ok_or_else(|| anyhow!("内核包里没有 {CORE_EXE}"))?;
     let ver = probe_version(&exe).context("下载到的内核无法运行，已放弃安装")?;
+    let sha256 = sha256_file(&exe).context("无法读取下载到的内核，已放弃安装")?;
 
     let (dst, leftover) = swap_core_in(&exe, &stage, target_dir)?;
     // 有进程正从旧文件运行时 Windows 允许改名但不允许删除，备份会留下。
@@ -1109,7 +1120,12 @@ pub fn install_from_zip(zip: &[u8], target_dir: &Path) -> Result<PathBuf> {
         ));
     }
     log_line(&format!("内核已安装到 {}（{ver}）", dst.display()));
-    Ok(dst)
+    Ok(InstalledCore {
+        exe: dst,
+        version: ver,
+        flavor,
+        sha256,
+    })
 }
 
 fn bak_path(target_dir: &Path) -> PathBuf {
@@ -1533,61 +1549,46 @@ mod tests {
     }
 
     #[test]
-    fn resolve_prefers_custom_then_newest_of_beside_and_data_then_path() {
-        let root = tmpdir("resolve");
+    fn explicit_custom_paths_win_and_do_not_fall_back() {
+        let root = tmpdir("resolve-custom");
         let exe_dir = root.join("app");
         let data = root.join("data");
         let custom = root.join("fork").join(CORE_EXE);
-        let beside = exe_dir.join("core").join(CORE_EXE);
-        let in_data = data.join("core").join(CORE_EXE);
-
-        // 什么都没有：不报错，交给调用方。PATH 那一档换成"一定找不到"，
-        // 否则在装了 rclone 的机器上第一条断言必然假失败。
-        let find = |custom: &str| resolve_with(custom, &exe_dir, &data, false, |_| None);
-        std::fs::create_dir_all(&exe_dir).unwrap();
-        std::fs::create_dir_all(&data).unwrap();
-        assert!(find("").unwrap().is_none());
-
-        touch(&in_data);
-        let l = find("").unwrap().unwrap();
-        assert_eq!(l.source, Source::DataDir);
-
-        // 两个都在、都是跑不起来的假 exe：选我们管理的数据目录那份，
-        // 这样"更新内核"至少能覆盖到实际在用的文件
-        touch(&beside);
-        let l = find("").unwrap().unwrap();
-        assert_eq!(l.source, Source::DataDir);
-
-        // 用户显式指定的 fork 必须压过随包的官方内核，否则设置等于没生效
         touch(&custom);
-        let l = find(custom.to_str().unwrap()).unwrap().unwrap();
-        assert_eq!(l.source, Source::Custom);
-        assert_eq!(l.exe, custom);
-
-        // 指向目录也认
-        let l = find(custom.parent().unwrap().to_str().unwrap())
-            .unwrap()
-            .unwrap();
-        assert_eq!(l.source, Source::Custom);
-
+        touch(&exe_dir.join("core").join(CORE_EXE));
+        touch(&data_core_exe(&data));
+        let mut cfg = crate::config::CoreCfg::default();
+        for input in [custom.as_path(), custom.parent().unwrap()] {
+            cfg.path = input.to_str().unwrap().into();
+            let located = resolve_with(&cfg, &exe_dir, &data, |_| None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(located.source, Source::Custom);
+            assert_eq!(located.exe, custom);
+        }
+        cfg.path = root.join("nope").to_str().unwrap().into();
+        let error = resolve_with(&cfg, &exe_dir, &data, |_| None).unwrap_err();
+        assert!(error.to_string().contains("不会自动改用"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn resolve_refuses_to_fall_back_when_custom_path_is_missing() {
-        let root = tmpdir("resolve-missing");
+    fn unusable_candidates_fall_back_to_path() {
+        let root = tmpdir("resolve-unusable");
         let exe_dir = root.join("app");
         let data = root.join("data");
         touch(&exe_dir.join("core").join(CORE_EXE));
-        // 随包内核存在，但用户指定了另一个不存在的路径
-        let err = resolve(root.join("nope").to_str().unwrap(), &exe_dir, &data, false)
-            .expect_err("指定路径不存在时必须报错，而不是悄悄换成随包内核");
-        let msg = err.to_string();
-        assert!(msg.contains("不存在"), "错误信息要说明路径不存在: {msg}");
-        assert!(
-            msg.contains("不会自动改用"),
-            "错误信息要说明不会回退: {msg}"
-        );
+        touch(&data_core_exe(&data));
+        let cfg = crate::config::CoreCfg::default();
+        assert!(resolve_with(&cfg, &exe_dir, &data, |_| None)
+            .unwrap()
+            .is_none());
+        let path_exe = root.join("path").join(CORE_EXE);
+        let located = resolve_with(&cfg, &exe_dir, &data, |_| Some(path_exe.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(located.source, Source::Path);
+        assert_eq!(located.exe, path_exe);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1596,121 +1597,116 @@ mod tests {
         assert!(ver_key("v1.67.0") > ver_key("v1.66.1"));
         assert!(ver_key("v1.70.0") > ver_key("v1.9.9"));
         assert_eq!(ver_key("v1.67.0"), ver_key("1.67.0"));
-        // 跟不上版本的尾巴不影响数字段比较，取不到数字的一侧当作更旧
         assert!(ver_key("v1.67.0-beta.1234.abcdef") > ver_key("v1.66.0"));
         assert!(ver_key("v1.67.0") > ver_key("garbage"));
     }
 
-    /// 同版本不同渠道：数据目录里那份才算数。
-    ///
-    /// 增强版报 `v1.76.0-extra`、原版报 `v1.76.0`，数字段完全相同。若这里判给随包
-    /// 那份，用户在 1.76.0 上换渠道就会"安装成功、进程重启、端口换新，版本号却一直
-    /// 是旧渠道"——界面看起来就是重连之后版本没刷新。
     #[test]
-    fn same_numeric_version_prefers_the_kernel_in_the_data_dir() {
-        assert!(pick_data_core(
-            Some("v1.76.0-extra"),
-            Some("v1.76.0"),
-            false
-        ));
-        // 换回去（原版 → 增强版）同样要认数据目录那份
-        assert!(pick_data_core(
-            Some("v1.76.0"),
-            Some("v1.76.0-extra"),
-            false
-        ));
-        // 版本真的更新了，才让版本高的那一侧赢
-        assert!(pick_data_core(
-            Some("v1.76.0-extra"),
-            Some("v1.77.0"),
-            false
-        ));
-        assert!(!pick_data_core(
-            Some("v1.77.0"),
-            Some("v1.76.0-extra"),
-            false
-        ));
-        // 跑不起来的一侧不参与比较
-        assert!(pick_data_core(None, Some("v1.76.0"), false));
-        assert!(!pick_data_core(Some("v1.76.0"), None, false));
-        assert!(pick_data_core(None, None, false));
+    fn desired_flavor_beats_a_newer_or_same_version_wrong_flavor() {
+        let packaged = Some("rclone v1.76.0-extra");
+        for legacy in [Some("rclone v1.76.0"), Some("rclone v1.77.0")] {
+            assert_eq!(
+                select_local_core(packaged, legacy, Flavor::Extra, None),
+                Some(Source::BesideExe)
+            );
+            assert_eq!(
+                select_local_core(packaged, legacy, Flavor::Official, None),
+                Some(Source::DataDir)
+            );
+            assert_eq!(
+                select_local_core(packaged, legacy, Flavor::Extra, Some(Flavor::Official)),
+                Some(Source::BesideExe)
+            );
+        }
+        assert_eq!(
+            select_local_core(packaged, None, Flavor::Official, Some(Flavor::Official)),
+            Some(Source::BesideExe)
+        );
     }
 
-    /// 用户明确装过的托管内核，跟随包那份版本高低无关。
-    ///
-    /// 这一例就是评审指出的跨渠道错位：随包的增强版数字更新（`v1.77.0-extra`），
-    /// 用户明确装的原版数字更低（`v1.76.0`）；只比版本必然把渠道改回增强版，
-    /// 用户那次安装等于白装。
     #[test]
-    fn an_explicit_managed_install_beats_any_bundled_kernel() {
-        // 装过：数据目录那份数字更低也认它
-        assert!(pick_data_core(Some("v1.77.0-extra"), Some("v1.76.0"), true));
-        assert!(pick_data_core(Some("v1.76.0-extra"), Some("v1.76.0"), true));
-        // 没装过：同样的输入退回比版本
-        assert!(!pick_data_core(
-            Some("v1.77.0-extra"),
-            Some("v1.76.0"),
-            false
-        ));
-        // 装过但那份跑不起来：回落随包，不能死守一个坏 exe
-        assert!(!pick_data_core(Some("v1.76.0-extra"), None, true));
-        // 只有数据目录那份：照旧选它
-        assert!(pick_data_core(None, Some("v1.76.0"), true));
-    }
-
-    /// 手填的路径永远压过托首选，就算装过托管内核也一样。
-    ///
-    /// 否则又成了"设置存在但不生效"：用户为某个后端特地挑的 fork 会被我们装的那份盖住。
-    #[test]
-    fn custom_path_wins_even_when_a_managed_install_is_recorded() {
-        let root = tmpdir("resolve-custom-first");
-        let exe_dir = root.join("app");
-        let data = root.join("data");
-        let custom = root.join("fork").join(CORE_EXE);
-        touch(&exe_dir.join("core").join(CORE_EXE));
-        touch(&data.join("core").join(CORE_EXE));
-        touch(&custom);
-
-        let l = resolve_with(custom.to_str().unwrap(), &exe_dir, &data, true, |_| None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(l.source, Source::Custom);
-        assert_eq!(l.exe, custom);
-
-        // 装过托管内核时，指向不存在的路径同样要报错，不能悄悄改用我们装的那份
-        let err = resolve_with(
-            root.join("nope").to_str().unwrap(),
-            &exe_dir,
-            &data,
-            true,
-            |_| None,
-        )
-        .expect_err("指定路径不存在时必须报错");
-        assert!(err.to_string().contains("不存在"));
+    fn matching_verified_install_beats_packaged_core_after_config_round_trip() {
+        let root = tmpdir("resolve-recorded");
+        let exe = data_core_exe(&root);
+        touch(&exe);
+        let mut cfg = crate::config::CoreCfg::default();
+        let install = InstalledCore {
+            sha256: sha256_file(&exe).unwrap(),
+            exe,
+            version: "rclone v1.76.0".into(), // even if a verified extra build does not report its suffix
+            flavor: Flavor::Extra,
+        };
+        cfg.record_install(&install);
+        let json = serde_json::to_string(&cfg).unwrap();
+        let cfg: crate::config::CoreCfg = serde_json::from_str(&json).unwrap();
+        let recorded = cfg.recorded_flavor(&install.exe);
+        assert_eq!(recorded, Some(Flavor::Extra));
+        assert_eq!(
+            select_local_core(
+                Some("rclone v1.77.0-extra"),
+                Some(&install.version),
+                Flavor::Extra,
+                recorded
+            ),
+            Some(Source::DataDir)
+        );
+        std::fs::write(&install.exe, b"replacement with the same version").unwrap();
+        assert_eq!(cfg.recorded_flavor(&install.exe), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 应用重启后仍选中用户装的那份，不依赖"这次安装刚好发生"。
-    ///
-    /// 走的是启动时同一条路：配置从磁盘读回来，判断依据只有 `flavor` 这个持久字段，
-    /// 所以重启不会把用户选过的渠道丢掉。
+    /// CI supplies the release executables; local unit tests need no downloaded binaries.
     #[test]
-    fn a_restart_keeps_using_the_kernel_the_user_installed() {
-        let mut cfg = crate::config::CoreCfg::default();
-        assert!(!cfg.has_managed_install(), "全新配置还没装过");
-        cfg.flavor = "official".to_string();
-        cfg.last_version = "rclone v1.76.0".to_string();
+    fn resolve_uses_real_packaged_core_flavors() {
+        let extra = std::env::var_os("RCGUI_TEST_CORE_EXTRA");
+        let official = std::env::var_os("RCGUI_TEST_CORE_OFFICIAL");
+        if extra.is_none() && official.is_none() {
+            return;
+        }
+        let extra =
+            extra.expect("RCGUI_TEST_CORE_EXTRA must point to the packaged extra executable");
+        let official = official
+            .expect("RCGUI_TEST_CORE_OFFICIAL must point to the packaged upstream executable");
+        let root = tmpdir("resolve-real-cores");
+        let exe_dir = root.join("app");
+        let data = root.join("data");
+        let bundled = exe_dir.join("core").join(CORE_EXE);
+        let previous = data_core_exe(&data);
+        touch(&bundled);
+        touch(&previous);
+        std::fs::copy(extra, &bundled).unwrap();
+        std::fs::copy(official, &previous).unwrap();
+        let extra_version = probe_version(&bundled).unwrap();
+        let official_version = probe_version(&previous).unwrap();
+        assert_eq!(
+            Flavor::of_version(&extra_version),
+            Flavor::Extra,
+            "{extra_version}"
+        );
+        assert_eq!(
+            Flavor::of_version(&official_version),
+            Flavor::Official,
+            "{official_version}"
+        );
 
-        // 存一轮再读回来，模拟写盘后重新启动
-        let json = serde_json::to_string(&cfg).unwrap();
-        let reloaded: crate::config::CoreCfg = serde_json::from_str(&json).unwrap();
-        assert!(reloaded.has_managed_install());
-        assert_eq!(reloaded.normalized_flavor(), Flavor::Official);
-        assert!(pick_data_core(
-            Some("v1.77.0-extra"),
-            Some("v1.76.0"),
-            reloaded.has_managed_install()
-        ));
+        // Simulate legacy config left by a previous official core while using the extra package.
+        let mut cfg: crate::config::CoreCfg =
+            serde_json::from_str(r#"{"last_version":"rclone v1.76.0"}"#).unwrap();
+        assert_eq!(
+            resolve(&cfg, &exe_dir, &data).unwrap().unwrap().exe,
+            bundled
+        );
+        cfg.flavor = "extra".into();
+        assert_eq!(
+            resolve(&cfg, &exe_dir, &data).unwrap().unwrap().exe,
+            bundled
+        );
+        cfg.flavor = "official".into();
+        assert_eq!(
+            resolve(&cfg, &exe_dir, &data).unwrap().unwrap().exe,
+            previous
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1825,6 +1821,18 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa *rclone-v1.68.1
             Some("1.76.0-extra"),
             Some(Flavor::Extra)
         ));
+    }
+
+    #[test]
+    fn needs_install_changes_channel_even_if_its_release_is_older() {
+        for recorded in [None, Some(Flavor::Official)] {
+            assert!(needs_install(
+                Flavor::Extra,
+                "1.76.0",
+                Some("rclone v1.77.0"),
+                recorded
+            ));
+        }
     }
 
     /// 探测不到版本（exe 不在、跑不起来、输出不认识）一律当没装好。

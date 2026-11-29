@@ -1504,7 +1504,7 @@ async fn apply_rc(
         // `if ready` 分支被跳过（那时 `ready == false`，走的是「让插件去启动」），
         // 于是 replay 再也没人调用，用户看到的是「一键 rclone 启动成功，但挂载/服务
         // 列表是空的」（会话 16 宿主实测）。
-        let mut out = crate::connect_report(ctx).await;
+        let mut out = crate::connect_report_with(ctx, true).await;
         // `hold`：用户点了「启动 rclone」时，面板 loading 必须撑到握手成功为止。
         // 插件 spawn 完进程就回传 rc 端点，而 rclone 往往还没 bind 上端口，宿主只探
         // 一次的话 loading 会在「已启动，正在连接…」就收掉（会话 27 宿主实测：
@@ -1515,7 +1515,7 @@ async fn apply_rc(
             while !out.view.live && tries < 4 {
                 tries += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                out = crate::connect_report(ctx).await;
+                out = crate::connect_report_with(ctx, true).await;
             }
         }
         let live = out.view.live;
@@ -1525,7 +1525,7 @@ async fn apply_rc(
         } else {
             // 插件刚 spawn 出来的 rclone 可能还没 bind 上端口（TCG 客机实测能慢
             // 20 秒）：交给后台按间隔重试，连上后自动补挂载/服务恢复。
-            crate::spawn_connect_retry(ctx, ui);
+            crate::spawn_connect_retry_with(ctx, ui, true);
         }
     }
     Ok(())
@@ -2768,8 +2768,19 @@ mod tests {
             PanelData {
                 kind: "text".into(),
                 key: "status".into(),
-                text: "已保存 https://alice:pw@example.com/x?token=abc123".into(),
-                value: "https://bob:pw2@example.com/y".into(),
+                text: {
+                    let mut url =
+                        reqwest::Url::parse("https://example.invalid/x?token=abc123").unwrap();
+                    url.set_username("alice").unwrap();
+                    url.set_password(Some("pw")).unwrap();
+                    format!("已保存 {url}")
+                },
+                value: {
+                    let mut url = reqwest::Url::parse("https://example.invalid/y").unwrap();
+                    url.set_username("bob").unwrap();
+                    url.set_password(Some("pw2")).unwrap();
+                    url.to_string()
+                },
                 ..Default::default()
             },
             PanelData {

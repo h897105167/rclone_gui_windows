@@ -7,6 +7,39 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
 
+msgid "按升序排列"
+msgstr "Sorted ascending"
+
+msgid "按降序排列"
+msgstr "Sorted descending"
+
+msgid "无法读取目录，请重试"
+msgstr "Could not read the directory. Try again."
+
+msgid "没有远程存储"
+msgstr "No remotes configured"
+
+msgid "目录尚未加载"
+msgstr "Directory not loaded"
+
+msgid "此文件夹为空"
+msgstr "This folder is empty"
+
+msgid "共 {} 项"
+msgstr "{} items"
+
+msgid "本机文件列表"
+msgstr "Local file list"
+
+msgid "远程文件列表"
+msgstr "Remote file list"
+
+msgid "显示上级目录"
+msgstr "Show parent folders"
+
+msgid "已断开（显示的是上次快照）"
+msgstr "Disconnected (showing the last snapshot)"
+
 msgid " · 含错误"
 msgstr " · has errors"
 

@@ -11,6 +11,7 @@ mod cli;
 mod conf_io;
 mod config;
 mod core;
+mod files_mkdir;
 mod http;
 mod icon_asset;
 mod kernel_switch;
@@ -21,6 +22,7 @@ mod maintenance;
 mod persist;
 mod plugins;
 mod profiles;
+mod providers;
 mod proxy;
 mod reconcile;
 mod refresh;
@@ -78,7 +80,7 @@ pub mod test_lang {
 use anyhow::anyhow;
 use icon_asset::make_icon_rgba;
 use rcgui_rc::{ConnStatus, Handshake, ListEntry, RcState};
-use rclone_client::{local_fs, RcloneManager};
+use rclone_client::local_fs;
 use serde_json::{json, Value};
 use slint::{ComponentHandle, Model, ModelRc, VecModel, Weak};
 use std::path::{Path, PathBuf};
@@ -111,8 +113,14 @@ enum Cmd {
         name: String,
         local: PathBuf,
     },
-    FilesMkdir,
+    FilesMkdir {
+        remote: String,
+        path: String,
+        seq: i32,
+        epoch: u64,
+    },
     FilesDel {
+        target: BrowserTarget,
         name: String,
         is_dir: bool,
     },
@@ -190,6 +198,7 @@ enum Cmd {
     },
     /// 批量删除（勾选项，已在界面上确认过）
     FilesDelMany {
+        target: BrowserTarget,
         items: Vec<(String, bool)>,
     },
     /// 面包屑跳转：直接列出目标路径（成功后才更新界面）
@@ -381,8 +390,9 @@ struct Ctx {
     /// 连接状态（RC 调用入口）。UI 层只从这里取客户端，
     /// 不再经由进程管理器，从而与「rclone 进程是谁拉起的」解耦。
     rc: Arc<RcState>,
-    /// legacy：rclone 进程生命周期。阶段 7 移除。
-    mgr: Arc<RcloneManager>,
+    files_mkdir: tokio::sync::Mutex<()>,
+    connect_gate: tokio::sync::Mutex<()>,
+    verified_connection: std::sync::Mutex<Option<(u64, ConnView)>>,
     host: Arc<plugin_host::PluginHost>,
     store: Arc<kv::KvStore>,
     /// 插件长任务（下载 / 解压 / 安装）的进度广播，UI 每 200ms 拉一次
@@ -391,17 +401,7 @@ struct Ctx {
     http_restart: Arc<tokio::sync::Notify>,
     /// (name, type, usage) 全量远程缓存，筛选时避免重复请求
     remotes_cache: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
-    /// config/providers 结果缓存（后端类型参数模板）
-    providers_cache: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
-    /// 最近一次拉取 providers 失败的原因（空 = 成功）。用于在类型下拉为空时
-    /// 告诉用户「为什么选不了类型」，而不是只给一个空下拉框。
-    providers_err: Arc<std::sync::Mutex<Option<String>>>,
-    /// 换一次内核就加一。
-    ///
-    /// 抓 providers 要跨 `await`。换内核正好落在中间时，回来的清单属于**旧**内核；
-    /// 记下起点、回来再比一次，就能把它认出来并拒收，而不是写进缓存让「新建远程」
-    /// 一直显示上一个内核的类型。同理，内存缓存被清空之前起飞的请求也不会再写回来。
-    providers_epoch: Arc<std::sync::atomic::AtomicU64>,
+    providers: providers::Providers,
     /// 活动挂载缓存（含挂载中的 pending 项），用于筛选与盘符重复检测
     mounts_cache: Arc<std::sync::Mutex<Vec<MountRow>>>,
     /// 正在挂载中的 (rclone fs, 挂载点)
@@ -1387,6 +1387,11 @@ fn set_file_entries(ui: &MainWindow, rows: Vec<FileRow>) {
     }
     let g = ui.global::<FilesG>();
     let n = rows.len();
+    g.set_revision(g.get_revision().wrapping_add(1));
+    g.set_op_revision(-1);
+    g.set_op_idx(-1);
+    g.set_anchor(-1);
+    g.set_sel(-1);
     g.set_checked(ModelRc::from(Rc::new(VecModel::from(vec![false; n]))));
     g.set_checked_count(0);
     g.set_entries(ModelRc::from(Rc::new(VecModel::from(rows))));
@@ -2967,155 +2972,13 @@ async fn read_fields_from_ui(ui: &Weak<MainWindow>) -> Vec<FieldRow> {
     .unwrap_or_default()
 }
 
-/// 当前内核的身份串：provider 缓存按它分家。
-///
-/// 只放「换个内核就一定会变」的东西：托管还是自己指定的、实际用哪个 exe、哪个渠道。
-/// 端口和 pid 不放——它们每次启动都不一样，写进来等于每次都是新身份，缓存永远用不上。
-fn providers_identity(cfg: &config::AppConfig) -> String {
-    format!(
-        "{}|{}|{}",
-        cfg.core.normalized_mode(),
-        cfg.core.path.trim(),
-        cfg.core.normalized_flavor().as_str()
-    )
-}
-
-/// 由当前配置算身份串。配置锁只在这里短暂持有，不跨 `await`。
-fn current_providers_identity(ctx: &Arc<Ctx>) -> String {
-    providers_identity(&ctx.cfg.lock().unwrap())
-}
-
-/// 获取 providers（优先内存缓存 → 网络 → 磁盘缓存）。
-///
-/// **失败不能静默成空**：`config/providers` 拿不到时，类型下拉会是空的，
-/// 用户看到「新建远程」里一个类型都选不了，却完全不知道原因（实测反馈）。
-/// 因此这里：
-/// 1. 把失败原因记进 `providers_err`，供 UI 提示；
-/// 2. 回落到上次成功时的磁盘缓存，离线也能继续建远程。
-///
-/// 缓存**只服务给它的那个内核**：身份串对不上就当没有缓存（见
-/// [`providers_identity`]）。换内核之后还拿上一个内核的类型清单去建远程，
-/// 用户会看到一堆当前内核根本不认识的类型。
+/// 新远程的类型清单只用当前已握手端点，不从上次进程的磁盘缓存猜。
 async fn get_providers(ctx: &Arc<Ctx>) -> Value {
-    {
-        let cache = ctx.providers_cache.lock().unwrap();
-        if let Some(v) = cache.as_ref() {
-            return v.clone();
-        }
-    }
-    let identity = current_providers_identity(ctx);
-    let epoch = ctx
-        .providers_epoch
-        .load(std::sync::atomic::Ordering::SeqCst);
-    let client = ctx.rc.client().await;
-    let fetched = client.config_providers().await;
-    // 这一趟跨了 `await`：中途换过内核（epoch 变了）、或者配置里的身份已经不同，
-    // 手上这份就是旧内核的答复。照实交给调用方去显示，但绝不写进缓存。
-    let stale = ctx
-        .providers_epoch
-        .load(std::sync::atomic::Ordering::SeqCst)
-        != epoch
-        || current_providers_identity(ctx) != identity;
-    match fetched {
-        Ok(v) => {
-            if stale {
-                return v;
-            }
-            *ctx.providers_cache.lock().unwrap() = Some(v.clone());
-            *ctx.providers_err.lock().unwrap() = None;
-            save_providers_cache(&identity, &v);
-            v
-        }
-        Err(e) => {
-            let msg = e.to_string();
-            *ctx.providers_err.lock().unwrap() = Some(msg);
-            match load_providers_cache(&identity) {
-                Some(v) => {
-                    *ctx.providers_cache.lock().unwrap() = Some(v.clone());
-                    v
-                }
-                None => json!({}),
-            }
-        }
-    }
+    ctx.providers.get(&ctx.rc).await
 }
 
-/// 内核换了：把 provider 缓存整个作废。
-///
-/// 先抬 epoch 再清内存：正在飞的那一趟回来后看到 epoch 变了，就不会把自己的结果
-/// 写回缓存；清内存是为了让下一次 `get_providers` 一定去问新内核，而不是直接把
-/// 上一个内核的清单还给它。
 pub(crate) fn reset_providers_cache(ctx: &Arc<Ctx>) {
-    ctx.providers_epoch
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    *ctx.providers_cache.lock().unwrap() = None;
-    *ctx.providers_err.lock().unwrap() = None;
-}
-
-/// 上次成功拿到的 `config/providers` 落盘位置。
-fn providers_cache_path() -> std::path::PathBuf {
-    config::data_dir().join("providers_cache.json")
-}
-
-/// 缓存文件的内容：清单 + 「这是哪个内核给的」。
-///
-/// 只存清单是不够的：`providers_cache.json` 在数据目录里跨内核、跨渠道都在，
-/// 换成本地自选的 fork 之后，离线兜底会把这个文件里官方版的类型表冒充成
-/// fork 的类型表（用户实测：换了内核，类型列表一个没变）。
-#[derive(serde::Serialize, serde::Deserialize)]
-struct ProvidersCache {
-    /// [`providers_identity`] 的结果
-    identity: String,
-    /// `config/providers` 的原始回复
-    providers: Value,
-}
-
-/// `providers` 字段是不是空的（缺字段也算空）。
-fn providers_are_empty(v: &Value) -> bool {
-    v.get("providers")
-        .and_then(|p| p.as_array())
-        .map(|a| a.is_empty())
-        .unwrap_or(true)
-}
-
-/// 把 provider 列表存盘（仅用于离线兜底；失败不影响主流程）。
-fn save_providers_cache(identity: &str, v: &Value) {
-    save_providers_cache_at(&providers_cache_path(), identity, v);
-}
-
-/// [`save_providers_cache`] 的实际实现，路径由调用方给，测试才能不碰真实数据目录。
-///
-/// 返回是否真的写了盘：空清单不覆盖已有缓存（那是把一份好的兜底删掉）。
-fn save_providers_cache_at(path: &std::path::Path, identity: &str, v: &Value) -> bool {
-    if providers_are_empty(v) {
-        return false;
-    }
-    let body = ProvidersCache {
-        identity: identity.to_string(),
-        providers: v.clone(),
-    };
-    let Ok(text) = serde_json::to_string(&body) else {
-        return false;
-    };
-    std::fs::write(path, text).is_ok()
-}
-
-/// 读回离线兜底的缓存，只认身份相同的那份。
-///
-/// 旧版本写下的文件没有 `identity` 字段，解析会失败——那就当没有缓存：
-/// 一份不知道是谁给的类型表，比没有更危险。
-fn load_providers_cache(identity: &str) -> Option<Value> {
-    load_providers_cache_at(&providers_cache_path(), identity)
-}
-
-/// [`load_providers_cache`] 的实际实现，路径由调用方给。
-fn load_providers_cache_at(path: &std::path::Path, identity: &str) -> Option<Value> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let parsed: ProvidersCache = serde_json::from_str(&text).ok()?;
-    if parsed.identity != identity || providers_are_empty(&parsed.providers) {
-        return None;
-    }
-    Some(parsed.providers)
+    ctx.providers.invalidate();
 }
 
 // ---------------- 新建远程的类型下拉 ----------------
@@ -3179,6 +3042,7 @@ struct FilterResult {
 /// 类型下拉的当前状态。
 #[derive(Default)]
 struct TypeChoices {
+    stamp: Option<providers::Stamp>,
     /// 全部可选类型。顺序在搜索时不重排，这样清空搜索词能回到原样
     all: Vec<TypeChoice>,
     /// 按当前搜索词过滤后的那份；`RemotesG.type-idx` 指的是这一份的下标
@@ -3375,53 +3239,46 @@ fn push_type_selection(ui: &MainWindow, choices: &[TypeChoice], idx: Option<usiz
     });
 }
 
-/// 换内核之后，把「新建远程」的类型下拉按新内核重排一遍。
-///
-/// 只动类型清单，不动用户正在填的东西：名字、参数、高级/原始开关一概不碰，搜索框里的
-/// 字也照旧生效。选中项按**类型 id** 找回来（显示名会被插件换译文，id 不会）；
-/// 实在找不回来就写成「没选中」——宁可让保存拦一下，也不要拿另一套参数去建别的后端。
-///
-/// 编辑器没开着就什么都不做：清了锁内那份表，下次 `RemoteAdd` 会自己重建。
+/// 以新会话的类型表重绘新建表单，不用旧索引选中不同的后端。
 pub(crate) async fn refresh_remote_types(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
-    let Some((open, picked, query)) = read_ui(ui, |u: MainWindow| {
+    let open = read_ui(ui, |u| {
         let g = u.global::<RemotesG>();
-        (
-            g.get_show_editor(),
-            g.get_type_idx(),
-            g.get_type_query().to_string(),
-        )
+        g.get_show_editor() && g.get_edit_is_new()
     })
     .await
-    else {
-        return;
-    };
+    .unwrap_or(false);
     if !open {
         return;
     }
-    // 旧选中项先按 id 记住，再重建——顺序反过来就只能按显示名猜了。
-    let keep_id = {
-        let t = ctx.type_choices.lock().unwrap();
-        t.selected(picked).map(|c| c.id)
-    };
+    let stamp = ctx.providers.stamp(&ctx.rc);
     let providers = get_providers(ctx).await;
-    let derived = remote_types::collect(ctx);
-    let all = build_type_choices(&providers, &derived);
-    let (shown, idx) = {
-        let mut t = ctx.type_choices.lock().unwrap();
-        t.reset(all, keep_id.as_deref());
-        let keep = t.refilter(query.trim(), keep_id.as_deref());
-        (t.visible.clone(), keep.idx)
-    };
-    let kept = keep_id
-        .as_deref()
-        .and_then(|id| shown.iter().position(|c| c.id == id));
-    let lost = keep_id.is_some() && kept.is_none();
-    let pick = if picked < 0 { None } else { kept.or(idx) };
-    let _ = ui.upgrade_in_event_loop(move |u| {
-        push_type_selection(&u, &shown, pick);
-        if lost {
+    let all = build_type_choices(&providers, &remote_types::collect(ctx));
+    let ctx = ctx.clone();
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        let g = ui.global::<RemotesG>();
+        if ctx.providers.stamp(&ctx.rc) != stamp || !g.get_show_editor() || !g.get_edit_is_new() {
+            return;
+        }
+        let mut types = ctx.type_choices.lock().unwrap();
+        if types.stamp == Some(stamp) {
+            return;
+        }
+        let old = types.selected(g.get_type_idx());
+        let keep = old.as_ref().map(|c| c.id.as_str());
+        types.reset(all, keep);
+        types.refilter(g.get_type_query().trim(), keep);
+        types.stamp = Some(stamp);
+        let picked = old.as_ref().and_then(|old| {
+            types.visible.iter().position(|c| {
+                c.id == old.id && c.backend == old.backend && c.derived == old.derived
+            })
+        });
+        push_type_selection(&ui, &types.visible, picked);
+        if old.is_some() && picked.is_none() {
+            g.set_provider_desc("".into());
+            g.set_edit_fields(ModelRc::default());
             toast_ui(
-                &u,
+                &ui,
                 2,
                 rcgui_i18n::t("这个类型在当前内核里没有了：请重新选一个类型再保存"),
             );
@@ -3449,10 +3306,20 @@ fn derived_params_text(d: &remote_types::Derived) -> String {
 }
 
 /// 更新编辑器字段列表和描述
-fn update_editor_fields(ui: &Weak<MainWindow>, providers: &Value, type_name: &str) {
+fn update_editor_fields(
+    ctx: &Arc<Ctx>,
+    ui: &Weak<MainWindow>,
+    stamp: providers::Stamp,
+    providers: &Value,
+    type_name: &str,
+) {
     let (desc, fields) = build_fields_from_provider(providers, type_name);
+    let ctx = ctx.clone();
     let _ = ui.upgrade_in_event_loop(move |ui| {
         let g = ui.global::<RemotesG>();
+        if ctx.providers.stamp(&ctx.rc) != stamp || !g.get_show_editor() {
+            return;
+        }
         g.set_provider_desc(desc.into());
         g.set_edit_fields(ModelRc::from(Rc::new(VecModel::from(fields))));
     });
@@ -3565,6 +3432,7 @@ async fn remote_delete_into(
     dir: String,
     items: Vec<(String, bool)>,
 ) -> bool {
+    let epoch = ctx.rc.epoch();
     let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_busy(true));
     let res = remote_ops::delete(ctx, remote, &dir, &items).await;
     let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_busy(false));
@@ -3577,7 +3445,13 @@ async fn remote_delete_into(
     };
     if !d.gone.is_empty() {
         let names = d.gone.clone();
-        let _ = ui.upgrade_in_event_loop(move |ui| prune_file_rows(&ui, &names));
+        let rc = ctx.rc.clone();
+        let pos = (remote.to_string(), dir);
+        let _ = ui.upgrade_in_event_loop(move |ui| {
+            if rc.is_live() && rc.epoch() == epoch && files_pos(&ui) == pos {
+                prune_file_rows(&ui, &names);
+            }
+        });
     }
     let gone = d.gone.len();
     let mut msg = rcgui_i18n::f("已删除 {} 项", &[&gone]);
@@ -3852,16 +3726,16 @@ fn main() {
     progress.set_ui(ui.as_weak());
     let ctx = Arc::new(Ctx {
         rc: rc.clone(),
-        mgr: Arc::new(RcloneManager::new(rc)),
+        files_mkdir: tokio::sync::Mutex::new(()),
+        connect_gate: tokio::sync::Mutex::new(()),
+        verified_connection: std::sync::Mutex::new(None),
         host,
         store,
         progress: progress.clone(),
         cfg: cfg_arc.clone(),
         http_restart: Arc::new(tokio::sync::Notify::new()),
         remotes_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
-        providers_cache: Arc::new(std::sync::Mutex::new(None)),
-        providers_err: Arc::new(std::sync::Mutex::new(None)),
-        providers_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        providers: providers::Providers::default(),
         mounts_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
         pending_mounts: Arc::new(std::sync::Mutex::new(Vec::new())),
         cancelled_mounts: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -4613,113 +4487,104 @@ async fn snapshot_view(ctx: &Arc<Ctx>) -> ConnView {
     }
 }
 
-/// 只做握手：不启停任何进程，只验证端点并抓取版本 / 实际配置路径 / 能力表。
-async fn handshake_only(ctx: &Arc<Ctx>) -> ConnOutcome {
-    let client = ctx.rc.client().await;
-    match Handshake::perform(&client).await {
-        Ok(hs) => {
-            // 握手成功才算真正「连上」（此前可能是占位客户端）
-            ctx.rc.set_connected(client).await;
-            // 关键：重连后必须清掉 provider 缓存。
-            // 对端可能换了实例/版本，也可能上一次是因为 rclone 侧没配 RC 认证
-            // 才失败的。不清的话，用户即使修好认证、点「重新握手」，
-            // 类型列表也永远停在旧结果（实测反馈：握手成功但 type 不更新）。
-            *ctx.providers_cache.lock().unwrap() = None;
-            *ctx.providers_err.lock().unwrap() = None;
-            // 顺手预取一次：让「拿不到类型」这件事在连接时就暴露，而不是等建远程
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(8), get_providers(ctx)).await;
-            // 重连后必须重新下发限速：对端可能是新实例，或状态已被重置
-            ctx.last_bwlimit.lock().unwrap().clear();
-            let mut view = snapshot_view(ctx).await;
-            view.version = if hs.version.version.is_empty() {
-                "—".to_string()
-            } else {
-                hs.version.version.clone()
-            };
-            // 能力告警与缺失能力分开描述（不要把「能力缺失」说成「连接失败」）
-            let mut notes = Vec::new();
-            if hs.auth_unset {
-                // 连上了但对端没配 RC 鉴权：除 core/version 外全是 403，
-                // 挂载 / 服务 / 参数读取都做不了。具体文案由握手自己塞进
-                // warnings（下面统一并入 notes），这里不要再补一条，
-                // 否则同一件事会被说两遍。
-            } else if !hs.is_compatible() {
-                notes.push(rcgui_i18n::f("缺少必需能力：{}", &[&(hs.missing_text())]));
-            }
-            notes.extend(hs.warnings.iter().cloned());
-            view.error = notes.join("；");
-            ConnOutcome {
-                view,
-                version: Some(hs.version),
-            }
+/// 更新界面使用的认证快照。只投影实际连接，不根据下载渠道猜版本。
+pub(crate) async fn apply_current_connection(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
+    let epoch = ctx.rc.epoch();
+    let mut view = snapshot_view(ctx).await;
+    if view.live {
+        if let Some((_, verified)) = ctx
+            .verified_connection
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(verified_epoch, _)| *verified_epoch == epoch)
+        {
+            view = verified.clone();
         }
-        Err(e) => {
-            ctx.rc.set_disconnected(Some(e.describe())).await;
-            let mut view = snapshot_view(ctx).await;
-            view.error = format!("{}：{}（{}）", e.kind.label(), e.kind.hint(), e.detail);
-            ConnOutcome {
-                view,
-                version: None,
-            }
-        }
+    }
+    if ctx.rc.epoch() == epoch {
+        apply_conn_view(ui, view);
     }
 }
 
-/// 建立连接：**只连用户保存的 endpoint**，绝不启动 rclone 进程。
-///
-/// 连不上就是离线模式（保留本地档案与上次快照），不回退、不兜底启动进程。
+/// 只握手，不启停进程。直到版本、鉴权和能力检查结束才发布客户端。
 async fn connect_report(ctx: &Arc<Ctx>) -> ConnOutcome {
+    connect_report_with(ctx, false).await
+}
+
+async fn connect_report_with(ctx: &Arc<Ctx>, explicit_endpoint: bool) -> ConnOutcome {
+    let _gate = ctx.connect_gate.lock().await;
     let cfg = ctx.cfg.lock().unwrap().clone();
-    // 自己管理的内核优先：它的端口与凭据每次启动都是新的，只存在于内存里，
-    // 配置文件里的外部地址此时是过期的。
     let managed = ctx.maint.core.endpoint();
-    if let Some((url, user, pass)) = managed {
-        let attempt = ctx.mgr.attach(&url, Some(user), Some(pass)).await;
-        return match attempt {
-            Ok(_) => handshake_only(ctx).await,
-            Err(e) => {
-                let mut view = snapshot_view(ctx).await;
-                view.error = e.to_string();
-                ConnOutcome {
-                    view,
-                    version: None,
-                }
-            }
+    let epoch = ctx.rc.epoch();
+    let (url, user, password) = if let Some((url, user, password)) = &managed {
+        (url.clone(), Some(user.clone()), Some(password.clone()))
+    } else if explicit_endpoint || cfg.core.normalized_mode() == "external" {
+        let user = Some(cfg.rclone.user).filter(|u| !u.is_empty());
+        let password = user.as_ref().map(|_| cfg.rclone.pass);
+        (cfg.rclone.url, user, password)
+    } else {
+        return ConnOutcome {
+            view: snapshot_view(ctx).await,
+            version: None,
+        };
+    };
+    let client = Arc::new(rcgui_rc::RcClient::new(&url, user, password));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        Handshake::perform(&client),
+    )
+    .await;
+    if ctx.rc.epoch() != epoch || ctx.maint.core.endpoint() != managed {
+        return ConnOutcome {
+            view: snapshot_view(ctx).await,
+            version: None,
         };
     }
-    // 只要设置了用户名就带上 Authorization（密码可以为空）。
-    //
-    // 为什么不等密码非空才带：`rclone rcd --rc-user gui`（不带 --rc-pass）确实会
-    // 开启鉴权，此时客户端必须发 `Basic gui:`（空密码）。原来的
-    // `(!pass.is_empty()).then(...)` 会让 auth=None，握手直接 401
-    // —— 内置插件「一键 rclone」只填用户名时就会踩到这个坑（已实测）。
-    let has_user = !cfg.rclone.user.is_empty();
-    let pass = if has_user {
-        Some(cfg.rclone.pass.clone())
-    } else {
-        None
-    };
-    let attempt = ctx
-        .mgr
-        .attach(
-            &cfg.rclone.url,
-            Some(cfg.rclone.user.clone()).filter(|u| !u.is_empty()),
-            pass,
-        )
-        .await
-        .map(|_| None::<String>);
-    match attempt {
-        Ok(_) => handshake_only(ctx).await,
-        Err(e) => {
-            let mut view = snapshot_view(ctx).await;
-            view.error = e.to_string();
-            ConnOutcome {
-                view,
-                version: None,
+    let mut notes = Vec::new();
+    let mut version = None;
+    let mut usable = false;
+    match result {
+        Ok(Ok(hs)) => {
+            let compatible = hs.is_compatible();
+            if !hs.auth_unset && !compatible {
+                notes.push(rcgui_i18n::f("缺少必需能力：{}", &[&hs.missing_text()]));
             }
+            // 老外部端点可继续用现有接口。自管内核必须确认自己的配置路径和能力表。
+            usable = !hs.auth_unset
+                && (managed.is_none()
+                    || (compatible && hs.config.is_some() && hs.methods.is_some()));
+            notes.extend(hs.warnings);
+            version = Some(hs.version);
         }
+        Ok(Err(e)) => notes.push(format!(
+            "{}：{}（{}）",
+            e.kind.label(),
+            e.kind.hint(),
+            e.detail
+        )),
+        Err(_) => notes.push(rcgui_i18n::t("请求超时").to_string()),
     }
+    let error = notes.join("；");
+    reset_providers_cache(ctx);
+    if usable {
+        ctx.rc.set_connected(client).await;
+        ctx.last_bwlimit.lock().unwrap().clear();
+    } else {
+        ctx.rc.set_disconnected(Some(error.clone())).await;
+    }
+    let mut view = snapshot_view(ctx).await;
+    view.error = error;
+    if !view.live {
+        view.endpoint_url = url;
+    }
+    if let Some(v) = &version {
+        view.version = v.version.clone();
+    }
+    if view.live {
+        *ctx.verified_connection.lock().unwrap() = Some((ctx.rc.epoch(), view.clone()));
+    }
+    ConnOutcome { view, version }
 }
 
 /// 连接成功后自动恢复上次的挂载/服务（含「待应用」的代理绑定）。
@@ -4766,6 +4631,10 @@ pub(crate) async fn handshake_live(ctx: &Arc<Ctx>) -> bool {
 ///
 /// 重试期间界面保持上一次的结果（不刷错误事件），连上后自动补恢复。
 pub(crate) fn spawn_connect_retry(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
+    spawn_connect_retry_with(ctx, ui, false);
+}
+
+fn spawn_connect_retry_with(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, explicit_endpoint: bool) {
     let ctx2 = ctx.clone();
     let ui2 = ui.clone();
     std::thread::spawn(move || {
@@ -4779,7 +4648,7 @@ pub(crate) fn spawn_connect_retry(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(40);
             while tokio::time::Instant::now() < deadline {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                let out = connect_report(&ctx2).await;
+                let out = connect_report_with(&ctx2, explicit_endpoint).await;
                 if out.view.live {
                     apply_conn_view(&ui2, out.view);
                     spawn_restore(&ctx2, &ui2);
@@ -5833,11 +5702,97 @@ async fn apply_bundle_to_rclone(
     (ok_remotes, ok_mounts, ok_serves, errs)
 }
 
-/// 返回 true 表示退出
-/// 文件页导航的统一实现：列出 `target`，**成功后才**更新路径、面包屑与列表。
-///
-/// 「进入子目录 / 返回上级 / 点面包屑」都走这里，避免三份几乎相同的代码各自出错；
-/// 过期请求（seq 不一致）只清 loading，绝不覆盖界面。
+// A refresh result, including one following a file operation, has to belong to
+// the page, remote/path and connection that actually issued it.
+#[derive(Clone, PartialEq, Eq)]
+struct FileListing {
+    seq: i32,
+    pos: (String, String),
+    epoch: u64,
+}
+
+async fn begin_file_listing(
+    ctx: &Arc<Ctx>,
+    ui: &Weak<MainWindow>,
+    seq: i32,
+) -> Option<FileListing> {
+    let rc = ctx.rc.clone();
+    read_ui(ui, move |ui| {
+        let g = ui.global::<FilesG>();
+        if ui.global::<NavG>().get_idx() != 1
+            || (seq == -1 && g.get_loading())
+            || (seq != -1 && seq != g.get_seq())
+        {
+            return None;
+        }
+        let pos = files_pos(&ui);
+        if pos.0.is_empty() || !rc.is_live() {
+            g.set_loading(false);
+            return None;
+        }
+        let seq = if seq == -1 {
+            let next = g.get_seq().wrapping_add(1);
+            g.set_seq(next);
+            next
+        } else {
+            seq
+        };
+        g.set_loading(true);
+        g.set_op_revision(-1);
+        Some(FileListing {
+            seq,
+            pos,
+            epoch: rc.epoch(),
+        })
+    })
+    .await
+    .flatten()
+}
+
+fn accept_file_listing(ui: &MainWindow, rc: &RcState, listing: &FileListing) -> bool {
+    let g = ui.global::<FilesG>();
+    if g.get_seq() != listing.seq {
+        return false;
+    }
+    g.set_loading(false);
+    rc.is_live()
+        && rc.epoch() == listing.epoch
+        && ui.global::<NavG>().get_idx() == 1
+        && files_pos(ui) == listing.pos
+}
+
+static FILE_LIST_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn finish_file_refresh(
+    ctx: &Arc<Ctx>,
+    ui: &Weak<MainWindow>,
+    listing: FileListing,
+    result: Result<Vec<FileRow>, String>,
+) {
+    let rc = ctx.rc.clone();
+    let _ = read_ui(ui, move |ui| {
+        if !accept_file_listing(&ui, &rc, &listing) {
+            return;
+        }
+        let g = ui.global::<FilesG>();
+        g.set_listed(result.is_ok());
+        g.set_list_error(result.is_err());
+        if result.is_ok() {
+            FILE_ROWS_EPOCH.store(listing.epoch, std::sync::atomic::Ordering::Release);
+        }
+        match result {
+            Ok(rows) => set_file_entries(&ui, rows),
+            Err(msg) => {
+                set_file_entries(&ui, Vec::new());
+                toast_ui(&ui, 2, msg);
+            }
+        }
+        apply_crumbs(&ui, file_crumbs(&listing.pos.0, &listing.pos.1));
+    })
+    .await;
+}
+
+/// 文件页导航：成功后才更新路径、面包屑与列表。
 async fn files_navigate(
     ctx: &Arc<Ctx>,
     ui: &Weak<MainWindow>,
@@ -5845,16 +5800,22 @@ async fn files_navigate(
     seq: i32,
     fail_prefix: String,
 ) {
-    let (remote, _) = ui_files_pos(ui).await;
-    if remote.is_empty() {
+    let _flight = FILE_LIST_GATE.lock().await;
+    let Some(listing) = begin_file_listing(ctx, ui, seq).await else {
         return;
-    }
+    };
+    let remote = listing.pos.0.clone();
     // 进入子目录 / 返回上级 / 点面包屑都从这里过：插件不在就别往下走了
     if let Some(msg) = remote_blocked(ctx, &remote).await {
-        let _ = ui.upgrade_in_event_loop(move |ui| {
-            ui.global::<FilesG>().set_loading(false);
-            toast_ui(&ui, 2, msg);
-        });
+        let rc = ctx.rc.clone();
+        let _ = read_ui(ui, move |ui| {
+            if accept_file_listing(&ui, &rc, &listing) {
+                ui.global::<FilesG>().set_list_error(true);
+                ui.global::<FilesG>().set_listed(false);
+                toast_ui(&ui, 2, msg);
+            }
+        })
+        .await;
         return;
     }
     let proxy_ep = remote_proxy_endpoint(ctx, &remote);
@@ -5883,23 +5844,20 @@ async fn files_navigate(
             }
         };
 
-    let cur_seq = read_ui(ui, |u| u.global::<FilesG>().get_seq())
-        .await
-        .unwrap_or(-2);
-    if seq >= 0 && cur_seq != seq {
-        let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_loading(false));
-        return;
-    }
-    let _ = ui.upgrade_in_event_loop(move |ui| {
+    let rc = ctx.rc.clone();
+    let _ = read_ui(ui, move |ui| {
+        if !accept_file_listing(&ui, &rc, &listing) {
+            return;
+        }
         let g = ui.global::<FilesG>();
-        g.set_loading(false);
+        g.set_list_error(res.is_err());
         match res {
             Ok(rows) => {
-                // 成功后才更新路径，避免网络慢时拼出不存在的路径
+                FILE_ROWS_EPOCH.store(listing.epoch, std::sync::atomic::Ordering::Release);
                 g.set_path(target.clone().into());
                 apply_crumbs(&ui, file_crumbs(&remote, &target));
-                // 走 set_file_entries：新建/切换目录后勾选态必须清空且长度对齐
                 set_file_entries(&ui, rows);
+                g.set_listed(true);
             }
             Err(e) => {
                 let msg = crate::proxy::annotate_error(
@@ -5909,8 +5867,8 @@ async fn files_navigate(
                 toast_ui(&ui, 2, msg);
             }
         }
-        g.set_sel(-1);
-    });
+    })
+    .await;
 }
 
 /// 命令入口：**用户操作**按「暂停轮询 → 动手前对齐 → 执行 → 动手后再对齐」走。
@@ -6105,140 +6063,123 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             Box::pin(handle_cmd(ctx, ui, Cmd::Quit)).await
         }
         Cmd::FilesInit => {
+            let Some(seq) = read_ui(ui, |ui| {
+                (ui.global::<NavG>().get_idx() == 1).then(|| ui.global::<FilesG>().get_seq())
+            })
+            .await
+            .flatten() else {
+                return false;
+            };
+            let epoch = ctx.rc.epoch();
+            if !ctx.rc.is_live() {
+                return false;
+            }
             let client = ctx.rc.client().await;
-            let remotes = client.list_remotes().await.unwrap_or_default();
-            let _ = ui.upgrade_in_event_loop(move |ui| {
-                ui.global::<FilesG>()
-                    .set_remotes(ModelRc::from(Rc::new(VecModel::from(
-                        remotes
-                            .iter()
-                            .map(|r| r.clone().into())
-                            .collect::<Vec<slint::SharedString>>(),
-                    ))));
-                ui.global::<FilesG>().set_remote_idx(0);
-            });
-            // 给事件循环留时间完成 remotes 设置，避免 FilesRefresh 读到空 remote
-            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            let _ = Box::pin(handle_cmd(ctx, ui, Cmd::FilesRefresh { seq: -1 })).await;
+            let remotes = client.list_remotes().await;
+            let rc = ctx.rc.clone();
+            let refresh = read_ui(ui, move |ui| {
+                let g = ui.global::<FilesG>();
+                if ui.global::<NavG>().get_idx() != 1
+                    || g.get_seq() != seq
+                    || !rc.is_live()
+                    || rc.epoch() != epoch
+                {
+                    return false;
+                }
+                let remotes = match remotes {
+                    Ok(remotes) => remotes,
+                    Err(e) => {
+                        g.set_list_error(true);
+                        toast_ui(&ui, 2, rcgui_i18n::f("列目录失败: {}", &[&e]));
+                        return false;
+                    }
+                };
+                let old = files_pos(&ui).0;
+                let idx = remotes.iter().position(|name| *name == old).unwrap_or(0);
+                let selected = remotes.get(idx).cloned().unwrap_or_default();
+                if old != selected {
+                    g.set_path("".into());
+                    g.set_listed(false);
+                    set_file_entries(&ui, Vec::new());
+                }
+                let names: Vec<slint::SharedString> = remotes.into_iter().map(Into::into).collect();
+                g.set_remotes(ModelRc::from(Rc::new(VecModel::from(names))));
+                g.set_remote_idx(if selected.is_empty() { -1 } else { idx as i32 });
+                apply_crumbs(&ui, file_crumbs(&selected, &g.get_path()));
+                g.set_list_error(false);
+                !selected.is_empty()
+            })
+            .await;
+            if refresh == Some(true) {
+                let _ = Box::pin(handle_cmd(ctx, ui, Cmd::FilesRefresh { seq: -1 })).await;
+            }
             false
         }
         Cmd::FilesRefresh { seq } => {
-            let (remote, path) = ui_files_pos(ui).await;
-            // remotes 尚未加载完成时静默跳过，避免 fs=":" 报错
-            if remote.is_empty() {
+            let _flight = FILE_LIST_GATE.lock().await;
+            let Some(listing) = begin_file_listing(ctx, ui, seq).await else {
                 return false;
-            }
-            // 插件不在时，被标记的远程连列目录都不给：清空列表 + 说清原因。
-            // 不能像以前那样悄悄落到 DAV 只读，那样用户看不出插件已经卸了。
+            };
+            let (remote, path) = listing.pos.clone();
             if let Some(msg) = remote_blocked(ctx, &remote).await {
-                let cur_seq = read_ui(ui, |u| u.global::<FilesG>().get_seq())
-                    .await
-                    .unwrap_or(-2);
-                if seq >= 0 && cur_seq != seq {
-                    let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_loading(false));
-                    return false;
-                }
-                let _ = ui.upgrade_in_event_loop(move |ui| {
-                    let g = ui.global::<FilesG>();
-                    set_file_entries(&ui, Vec::<FileRow>::new());
-                    // 面包屑照旧重建：路径本身还是用户看到的那个，只是里面没东西可看
-                    apply_crumbs(&ui, file_crumbs(&remote, &path));
-                    g.set_sel(-1);
-                    g.set_loading(false);
-                    toast_ui(&ui, 2, msg);
-                });
+                finish_file_refresh(ctx, ui, listing, Err(msg)).await;
                 return false;
             }
-            // 取一次「该远程是否绑了代理」：网络类错误没有代理证据时，
-            // 只给弱提示（见 proxy::annotate_error），不能断言是谁的问题。
-            let proxy_ep = remote_proxy_endpoint(ctx, &remote);
-            // k-vault 远程：列站点索引，比 DAV 新鲜，也不走那条抖动的 HTTP/2 链路
-            let sort = read_ui(ui, |u| {
-                (
-                    u.global::<FilesG>().get_sort_key().to_string(),
-                    u.global::<FilesG>().get_sort_desc(),
-                )
+            let sort = read_ui(ui, |ui| {
+                let g = ui.global::<FilesG>();
+                (g.get_sort_key().to_string(), g.get_sort_desc())
             })
             .await
             .unwrap_or_else(|| ("name".to_string(), false));
-            if let Some(res) = remote_list_rows(&ctx, &remote, &path, &sort.0, sort.1).await {
-                // 请求期间用户可能已换目录（seq 变化），丢弃过期结果
-                let cur_seq = read_ui(ui, |u| u.global::<FilesG>().get_seq())
-                    .await
-                    .unwrap_or(-2);
-                if seq >= 0 && cur_seq != seq {
-                    let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_loading(false));
-                    return false;
-                }
-                let _ = ui.upgrade_in_event_loop(move |ui| {
-                    let g = ui.global::<FilesG>();
-                    match res {
-                        Ok(rows) => set_file_entries(&ui, rows),
-                        Err(e) => {
-                            set_file_entries(&ui, Vec::<FileRow>::new());
-                            toast_ui(&ui, 2, rcgui_i18n::f("列目录失败: {}", &[&(e)]));
-                        }
-                    }
-                    apply_crumbs(&ui, file_crumbs(&remote, &path));
-                    g.set_sel(-1);
-                    g.set_loading(false);
-                });
-                return false;
-            }
-            let client = ctx.rc.client().await;
-            let fs = format!("{remote}:");
-            let mut res = tokio::time::timeout(
-                std::time::Duration::from_secs(15),
-                client.list(&fs, &path, None),
-            )
-            .await
-            .map_err(|_| anyhow!("{}", rcgui_i18n::t("请求超时")))
-            .and_then(|r| r.map_err(anyhow::Error::from));
-            // 站点在 Cloudflare 后面，HTTP/2 建连偶发抖动（"http2: client conn could not
-            // be established"）；这种错误自己会好，重试一次远好过让用户盯着红色报错。
-            if let Err(e) = &res {
-                if looks_like_transient_net(&e.to_string()) {
-                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-                    res = tokio::time::timeout(
-                        std::time::Duration::from_secs(30),
+            let res =
+                if let Some(res) = remote_list_rows(ctx, &remote, &path, &sort.0, sort.1).await {
+                    res
+                } else {
+                    let client = ctx.rc.client().await;
+                    let fs = format!("{remote}:");
+                    let mut res = tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
                         client.list(&fs, &path, None),
                     )
                     .await
-                    .map_err(|_| anyhow!("{}", rcgui_i18n::t("重试仍超时")))
+                    .map_err(|_| anyhow!("{}", rcgui_i18n::t("请求超时")))
                     .and_then(|r| r.map_err(anyhow::Error::from));
-                }
-            }
-            // 请求期间用户可能已发起更新操作（seq 变化），丢弃过期结果
-            let cur_seq = read_ui(ui, |u| u.global::<FilesG>().get_seq())
-                .await
-                .unwrap_or(-2);
-            if seq >= 0 && cur_seq != seq {
-                let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_loading(false));
-                return false;
-            }
-            let _ = ui.upgrade_in_event_loop(move |ui| {
-                let g = ui.global::<FilesG>();
-                match res {
-                    Ok(entries) => {
-                        let key = g.get_sort_key().to_string();
-                        let desc = g.get_sort_desc();
-                        // 走 set_file_entries：勾选数组与 entries 必须等长
-                        set_file_entries(&ui, file_rows(&entries, &key, desc));
+                    if res
+                        .as_ref()
+                        .is_err_and(|e| looks_like_transient_net(&e.to_string()))
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                        let check = listing.clone();
+                        let rc = ctx.rc.clone();
+                        let current = read_ui(ui, move |ui| {
+                            ui.global::<FilesG>().get_seq() == check.seq
+                                && ui.global::<NavG>().get_idx() == 1
+                                && rc.is_live()
+                                && rc.epoch() == check.epoch
+                                && files_pos(&ui) == check.pos
+                        })
+                        .await;
+                        if current == Some(true) {
+                            res = tokio::time::timeout(
+                                std::time::Duration::from_secs(30),
+                                client.list(&fs, &path, None),
+                            )
+                            .await
+                            .map_err(|_| anyhow!("{}", rcgui_i18n::t("重试仍超时")))
+                            .and_then(|r| r.map_err(anyhow::Error::from));
+                        }
                     }
-                    Err(e) => {
-                        set_file_entries(&ui, Vec::<FileRow>::new());
-                        let msg = crate::proxy::annotate_error(
-                            &rcgui_i18n::f("列目录失败: {}", &[&(e)]),
-                            proxy_ep.as_deref(),
-                        );
-                        toast_ui(&ui, 2, msg);
-                    }
-                }
-                // 切换远程时 Slint 会把 path 清空，这里按当前值重建面包屑
-                apply_crumbs(&ui, file_crumbs(&remote, &path));
-                g.set_sel(-1);
-                g.set_loading(false);
+                    res.map(|entries| file_rows(&entries, &sort.0, sort.1))
+                        .map_err(|e| e.to_string())
+                };
+            let proxy_ep = remote_proxy_endpoint(ctx, &remote);
+            let res = res.map_err(|e| {
+                crate::proxy::annotate_error(
+                    &rcgui_i18n::f("列目录失败: {}", &[&e]),
+                    proxy_ep.as_deref(),
+                )
             });
+            finish_file_refresh(ctx, ui, listing, res).await;
             false
         }
         Cmd::FilesEnter { name, seq } => {
@@ -6364,16 +6305,26 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             false
         }
         Cmd::FilesMoveList { path, seq } => {
+            let epoch = ctx.rc.epoch();
             let (remote, _) = ui_files_pos(ui).await;
-            if remote.is_empty() {
+            if remote.is_empty() || !ctx.rc.is_live() {
+                let _ = ui.upgrade_in_event_loop(move |ui| {
+                    let g = ui.global::<FilesG>();
+                    if g.get_move_seq() == seq {
+                        g.set_move_busy(false);
+                    }
+                });
                 return false;
             }
             // 这是「移动到…」的目录选择器，走的是 DAV 列目录：不拦的话
             // 用户还能借它把整个站点目录树翻一遍。
             if let Some(msg) = remote_blocked(ctx, &remote).await {
                 let _ = ui.upgrade_in_event_loop(move |ui| {
-                    ui.global::<FilesG>().set_move_busy(false);
-                    toast_ui(&ui, 2, msg);
+                    let g = ui.global::<FilesG>();
+                    if g.get_move_seq() == seq {
+                        g.set_move_busy(false);
+                        toast_ui(&ui, 2, msg);
+                    }
                 });
                 return false;
             }
@@ -6386,16 +6337,17 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             .await
             .map_err(|_| anyhow!("{}", rcgui_i18n::t("请求超时")))
             .and_then(|r| r.map_err(anyhow::Error::from));
-            let cur_seq = read_ui(ui, |u| u.global::<FilesG>().get_move_seq())
-                .await
-                .unwrap_or(-2);
-            if seq >= 0 && cur_seq != seq {
-                let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_move_busy(false));
-                return false;
-            }
+            let rc = ctx.rc.clone();
             let _ = ui.upgrade_in_event_loop(move |ui| {
                 let g = ui.global::<FilesG>();
+                if g.get_move_seq() != seq {
+                    return;
+                }
                 g.set_move_busy(false);
+                if !rc.is_live() || rc.epoch() != epoch || files_pos(&ui).0 != remote {
+                    return;
+                }
+                g.set_move_ready(res.is_ok());
                 match res {
                     Ok(entries) => {
                         let mut dirs: Vec<MoveDir> = entries
@@ -6535,50 +6487,32 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             }
             false
         }
-        Cmd::FilesMkdir => {
-            let (remote, path) = ui_files_pos(ui).await;
-            if let Some(msg) = remote_write_blocked(&ctx, &remote).await {
-                toast(ui, 2, msg);
+        Cmd::FilesMkdir {
+            remote,
+            path,
+            seq,
+            epoch,
+        } => {
+            files_mkdir::create(ctx, ui, remote, path, seq, epoch).await;
+            false
+        }
+        Cmd::FilesDel {
+            target,
+            name,
+            is_dir,
+        } => {
+            let BrowserTarget {
+                remote,
+                path,
+                epoch,
+            } = target;
+            if !ctx.rc.is_live() || ctx.rc.epoch() != epoch {
                 return false;
             }
             let client = ctx.rc.client().await;
-            let fs = format!("{remote}:");
-            // 先列出当前目录，挑一个没被占用的名字。
-            //
-            // 旧实现固定用「新建文件夹」，目录里已存在同名文件夹时 rclone 会
-            // 报 `directory already exists`，用户就只能自己先去改名再重试。
-            // 现在按「新建文件夹」「新建文件夹 (1)」「新建文件夹 (2)」… 递增。
-            let existing: Vec<String> = match tokio::time::timeout(
-                std::time::Duration::from_secs(15),
-                client.list(&fs, &path, None),
-            )
-            .await
-            {
-                Ok(Ok(entries)) => entries.into_iter().map(|e| e.name).collect(),
-                // 列目录失败不阻断创建：退回默认名，让 rclone 自己判断
-                _ => Vec::new(),
-            };
-            let name = unique_dir_name(rcgui_i18n::t("新建文件夹"), &existing);
-            let res = client.mkdir(&fs, &join_path(&path, &name)).await;
-            match res {
-                Ok(_) => {
-                    let chosen = name.clone();
-                    let _ = ui.upgrade_in_event_loop(move |ui| {
-                        ui.global::<FilesG>().set_rename_name(chosen.into());
-                    });
-                    let _ = Box::pin(handle_cmd(ctx, ui, Cmd::FilesRefresh { seq: -1 })).await;
-                    toast(
-                        ui,
-                        1,
-                        rcgui_i18n::f("文件夹已创建：{}（选中后可重命名）", &[&(name)]),
-                    );
-                }
-                Err(e) => toast(ui, 2, rcgui_i18n::f("创建失败: {}", &[&(e)])),
+            if ctx.rc.epoch() != epoch {
+                return false;
             }
-            false
-        }
-        Cmd::FilesDel { name, is_dir } => {
-            let (remote, path) = ui_files_pos(ui).await;
             // 插件接管的远程：普通 DAV 通道只读，正经的删除得由认领它的插件去做。
             // 认领者不在时这条远程不能当普通 DAV 用，所以 Orphan 分支直接拒绝，
             // 而不是让它落到下面的 `client.purge`。
@@ -6599,7 +6533,6 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                     return false;
                 }
             }
-            let client = ctx.rc.client().await;
             let fs = format!("{remote}:");
             let full = join_path(&path, &name);
             let res = if is_dir {
@@ -7085,13 +7018,21 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             });
             false
         }
-        Cmd::FilesDelMany { items } => {
+        Cmd::FilesDelMany { target, items } => {
             // 批量删除（多选模式）：删除前已在界面上确认过，这里逐个执行并汇总结果。
             if items.is_empty() {
                 return false;
             }
-            let (remote, path) = ui_files_pos(ui).await;
-            if remote.is_empty() {
+            let BrowserTarget {
+                remote,
+                path,
+                epoch,
+            } = target;
+            if !ctx.rc.is_live() || ctx.rc.epoch() != epoch {
+                return false;
+            }
+            let client = ctx.rc.client().await;
+            if ctx.rc.epoch() != epoch {
                 return false;
             }
             // 插件接管的远程：删除交回认领它的插件（普通 DAV 通道只读）。
@@ -7111,7 +7052,6 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                     return false;
                 }
             }
-            let client = ctx.rc.client().await;
             let fs = format!("{remote}:");
             let total = items.len();
             let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_busy(true));
@@ -7178,6 +7118,9 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                     Ok(rows) if crate::lightweight::suppress_rows(rows.len()) => {}
                     Ok(rows) => {
                         g.set_path(cur.clone().into());
+                        g.set_list_error(false);
+                        g.set_anchor(-1);
+                        g.set_op_idx(-1);
                         // 与远程侧同理：勾选数组按行数重建，否则 Slint 的 checked[i] 越界
                         let n = rows.len();
                         g.set_checked(ModelRc::from(Rc::new(VecModel::from(vec![false; n]))));
@@ -7186,6 +7129,7 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                         g.set_sel(-1);
                     }
                     Err(e) => {
+                        g.set_list_error(true);
                         // 路径无效 / 无权限：保留旧列表，只提示，不清空（避免界面突然空掉）
                         toast_ui(&ui, 2, rcgui_i18n::f("读取本机目录失败: {}", &[&(e)]));
                     }
@@ -8078,7 +8022,11 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             let ui2 = ui.clone();
             let ctx2 = ctx.clone();
             tokio::spawn(async move {
+                let stamp = ctx2.providers.stamp(&ctx2.rc);
                 let providers = get_providers(&ctx2).await;
+                if ctx2.providers.stamp(&ctx2.rc) != stamp {
+                    return;
+                }
                 // 类型清单 = 内核报的后端 + 启用插件声明的派生类型。
                 // 界面只拿显示名，真实 id 与落盘用的 backend 留在平行表里。
                 let derived = remote_types::collect(&ctx2);
@@ -8093,11 +8041,9 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 let query = read_ui(&ui2, |ui| ui.global::<RemotesG>().get_type_query())
                     .await
                     .unwrap_or_default();
-                let (shown, picked) = match ctx2.type_choices.lock() {
-                    Ok(mut t) => rebuilt_type_choices(&mut t, choices.clone(), &query),
-                    // 锁被毒死（别处 panic 过）：退化成一个不筛选的清单，至少能选。
-                    Err(_) => (choices.clone(), if empty { None } else { Some(0) }),
-                };
+                let mut table = TypeChoices::default();
+                let (shown, picked) = rebuilt_type_choices(&mut table, choices, &query);
+                table.stamp = Some(stamp);
                 let first = picked.and_then(|i| shown.get(i)).cloned();
                 // 派生类型带着插件给的初始参数：直接铺进「原始参数」，用户
                 // 不用自己敲已知的键。`type` 不写进文本，保存时按 backend 落盘。
@@ -8114,7 +8060,19 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 // 悄悄用第 0 项建一个别的后端。搜索一条都不剩时 `picked` 也是
                 // `None`，走同一个拒绝路径。
                 let pick = if empty { None } else { picked };
+                let editor_ctx = ctx2.clone();
+                let (desc, fields) = build_fields_from_provider(&providers, &fields_type);
                 let _ = ui2.upgrade_in_event_loop(move |ui| {
+                    let g = ui.global::<RemotesG>();
+                    if editor_ctx.providers.stamp(&editor_ctx.rc) != stamp
+                        || !g.get_show_editor()
+                        || !g.get_edit_is_new()
+                    {
+                        return;
+                    }
+                    *editor_ctx.type_choices.lock().unwrap() = table;
+                    g.set_provider_desc(desc.into());
+                    g.set_edit_fields(ModelRc::from(Rc::new(VecModel::from(fields))));
                     push_type_selection(&ui, &shown, pick);
                     if !seed.is_empty() {
                         ui.global::<RemotesG>()
@@ -8123,10 +8081,8 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 });
                 if empty {
                     let why = ctx2
-                        .providers_err
-                        .lock()
-                        .unwrap()
-                        .clone()
+                        .providers
+                        .error(&ctx2.rc)
                         .unwrap_or_else(|| rcgui_i18n::t("rclone 未返回后端类型列表").to_string());
                     // rclone 对 config/* 这类敏感接口要求配置 RC 认证；只连上
                     // core/version 并不代表能读配置（实测踩过）。托管内核由本程序
@@ -8149,29 +8105,29 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                         ),
                     );
                 }
-                update_editor_fields(&ui2, &providers, &fields_type);
             });
             false
         }
         Cmd::RemoteTypeChanged => {
             // 下拉里选中第几项 → 平行表里的真实 id 与 backend。
             // 显示名可能被插件改措辞（甚至中文化），绝不能拿它当类型名。
+            let stamp = ctx.providers.stamp(&ctx.rc);
             let picked_idx = read_ui(ui, |ui| ui.global::<RemotesG>().get_type_idx())
                 .await
                 .unwrap_or(0);
             let choice = match ctx.type_choices.lock() {
-                Ok(t) => t.selected(picked_idx),
-                Err(_) => None,
+                Ok(t) if t.stamp == Some(stamp) => t.selected(picked_idx),
+                _ => None,
             };
             let providers = get_providers(&ctx).await;
             let Some(choice) = choice else {
                 // 平行表还没建（启动后没打开过新建对话框）或下标越界：
                 // 按空类型渲染，至少不要把上一个类型的字段留在界面上。
-                update_editor_fields(ui, &providers, "");
+                update_editor_fields(ctx, ui, stamp, &providers, "");
                 return false;
             };
             let fields_type = form_fields_type(&choice);
-            update_editor_fields(ui, &providers, &fields_type);
+            update_editor_fields(ctx, ui, stamp, &providers, &fields_type);
             // 派生类型需要的内核后端可能不存在（例如 teldrive 只在 fork 里）。
             // 这里只说事实，不去替用户启动第二个 rclone。
             let mut lack_note: Option<String> = None;
@@ -8196,8 +8152,11 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 if let Some(seeded) =
                     seed_derived_defaults(&choice, &remote_types::collect(ctx), &current)
                 {
+                    let ctx = ctx.clone();
                     let _ = ui.upgrade_in_event_loop(move |ui| {
-                        ui.global::<RemotesG>().set_edit_params(seeded.into());
+                        if ctx.providers.stamp(&ctx.rc) == stamp {
+                            ui.global::<RemotesG>().set_edit_params(seeded.into());
+                        }
                     });
                 }
             }
@@ -8211,6 +8170,7 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             //
             // 反过来，选中项还在清单里就一律不动它：用户改搜索词不该被悄悄改成
             // 第一项，已经填了一半的参数也不能重铺。
+            let stamp = ctx.providers.stamp(&ctx.rc);
             let picked = read_ui(ui, |ui| ui.global::<RemotesG>().get_type_idx())
                 .await
                 .unwrap_or(0);
@@ -8219,11 +8179,11 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 Err(_) => None,
             };
             let (shown, result) = match ctx.type_choices.lock() {
-                Ok(mut t) => {
+                Ok(mut t) if t.stamp == Some(stamp) => {
                     let result = t.refilter(&query, keep.as_deref());
                     (t.visible.clone(), result)
                 }
-                Err(_) => return false,
+                _ => return false,
             };
             // 只有真的换了类型才需要换表单。
             let switched_to = if result.switched {
@@ -8233,7 +8193,7 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             };
             if let Some(choice) = switched_to.clone() {
                 let providers = get_providers(&ctx).await;
-                update_editor_fields(ui, &providers, &form_fields_type(&choice));
+                update_editor_fields(ctx, ui, stamp, &providers, &form_fields_type(&choice));
                 // 搜到派生类型时同样要把插件默认参数铺上：这条路径（输入搜索词就
                 // 换了类型）以前不铺，用户看到的原始文本和实际保存的内容不一致。
                 let current = read_ui(ui, |ui| {
@@ -8244,8 +8204,11 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 if let Some(seeded) =
                     seed_derived_defaults(&choice, &remote_types::collect(&ctx), &current)
                 {
+                    let ctx = ctx.clone();
                     let _ = ui.upgrade_in_event_loop(move |ui| {
-                        ui.global::<RemotesG>().set_edit_params(seeded.into());
+                        if ctx.providers.stamp(&ctx.rc) == stamp {
+                            ui.global::<RemotesG>().set_edit_params(seeded.into());
+                        }
                     });
                 }
             }
@@ -8253,7 +8216,7 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             // 像「按它填完就能保存」。按空类型重铺，只留通用输入；保存本来就会被拒。
             if result.idx.is_none() {
                 let providers = get_providers(&ctx).await;
-                update_editor_fields(ui, &providers, "");
+                update_editor_fields(ctx, ui, stamp, &providers, "");
             }
             let note: Option<String> = match (result.idx.is_some(), switched_to.as_ref()) {
                 // 一条都不剩：界面写成 -1，保存会被拒，所以要让用户知道该改搜索词。
@@ -8268,7 +8231,12 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 toast(ui, 2, note);
             }
             let idx = result.idx;
-            let _ = ui.upgrade_in_event_loop(move |ui| push_type_selection(&ui, &shown, idx));
+            let ctx = ctx.clone();
+            let _ = ui.upgrade_in_event_loop(move |ui| {
+                if ctx.providers.stamp(&ctx.rc) == stamp {
+                    push_type_selection(&ui, &shown, idx);
+                }
+            });
             false
         }
         Cmd::RemoteEditLoad { name } => {
@@ -8278,6 +8246,7 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 toast(ui, 2, msg);
                 return false;
             }
+            let stamp = ctx.providers.stamp(&ctx.rc);
             let client = ctx.rc.client().await;
             let dump = client.config_dump().await.unwrap_or(json!({}));
             let entry = dump.get(&name).cloned().unwrap_or(json!({}));
@@ -8315,7 +8284,12 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 Ok(mut t) => t.reset(vec![choice.clone()], Some(&choice.id)),
                 Err(_) => 0,
             };
+            let ctx = ctx.clone();
             let _ = ui.upgrade_in_event_loop(move |ui| {
+                if ctx.providers.stamp(&ctx.rc) != stamp {
+                    return;
+                }
+                ctx.type_choices.lock().unwrap().stamp = Some(stamp);
                 let g = ui.global::<RemotesG>();
                 let one = std::slice::from_ref(&choice);
                 push_type_choices(&ui, one, choice_idx);
@@ -8331,6 +8305,7 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             false
         }
         Cmd::RemoteSave => {
+            let stamp = ctx.providers.stamp(&ctx.rc);
             let (name, picked_idx, params_text, is_new, show_raw) = read_ui(ui, |ui| {
                 let g = ui.global::<RemotesG>();
                 // 下拉里只有显示名；真实类型要查平行表（插件可以改显示措辞）。
@@ -8357,8 +8332,8 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 }
             }
             let choice = match ctx.type_choices.lock() {
-                Ok(t) => t.selected(picked_idx),
-                Err(_) => None,
+                Ok(t) if t.stamp == Some(stamp) => t.selected(picked_idx),
+                _ => None,
             };
             let Some(choice) = choice else {
                 // 两种来源：类型清单还没建好（启动后没打开过新建对话框），或者当前
@@ -8410,6 +8385,10 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 Vec::new()
             };
             let client = ctx.rc.client().await;
+            if !ctx.rc.is_live() || ctx.providers.stamp(&ctx.rc) != stamp {
+                toast(ui, 2, rcgui_i18n::t("未连接"));
+                return false;
+            }
             let res = match build_save_request(&name, &choice, &derived, user, is_new) {
                 SaveRequest::Create {
                     name,
@@ -10252,19 +10231,46 @@ async fn plugin_add_from_dir(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
 
 // ---------------- UI 读取辅助 ----------------
 
-async fn ui_files_pos(ui: &Weak<MainWindow>) -> (String, String) {
-    read_ui(ui, |ui| {
-        let g = ui.global::<FilesG>();
-        let remotes = g.get_remotes();
-        let idx = g.get_remote_idx();
-        let remote = remotes
-            .row_data(idx.max(0) as usize)
-            .unwrap_or_default()
-            .to_string();
-        (remote, g.get_path().to_string())
+#[derive(Debug)]
+struct BrowserTarget {
+    remote: String,
+    path: String,
+    epoch: u64,
+}
+
+fn browser_target(ui: &MainWindow, rc: &RcState) -> Option<BrowserTarget> {
+    let g = ui.global::<FilesG>();
+    let epoch = rc.epoch();
+    if !rc.is_live()
+        || FILE_ROWS_EPOCH.load(std::sync::atomic::Ordering::Acquire) != epoch
+        || !g.get_listed()
+        || g.get_loading()
+        || g.get_busy()
+    {
+        return None;
+    }
+    let (remote, path) = files_pos(ui);
+    (!remote.is_empty()).then_some(BrowserTarget {
+        remote,
+        path,
+        epoch,
     })
-    .await
-    .unwrap_or_default()
+}
+
+static FILE_ROWS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn files_pos(ui: &MainWindow) -> (String, String) {
+    let g = ui.global::<FilesG>();
+    let remote = usize::try_from(g.get_remote_idx())
+        .ok()
+        .and_then(|idx| g.get_remotes().row_data(idx))
+        .unwrap_or_default()
+        .to_string();
+    (remote, g.get_path().to_string())
+}
+
+async fn ui_files_pos(ui: &Weak<MainWindow>) -> (String, String) {
+    read_ui(ui, |ui| files_pos(&ui)).await.unwrap_or_default()
 }
 
 // ---------------- 回调接线 ----------------
@@ -10312,11 +10318,15 @@ fn wire_callbacks(
         let tx = tx.clone();
         let ui = ui.as_weak();
         move || {
-            // 抢占式刷新：递增 seq 使旧的在途请求结果失效
+            // A refresh is also a retry when the remote chooser has not loaded yet.
             let Some(ui) = ui.upgrade() else { return };
             let g = ui.global::<FilesG>();
+            if files_pos(&ui).0.is_empty() {
+                let _ = tx.send(Cmd::FilesInit);
+                return;
+            }
             g.set_loading(true);
-            g.set_seq(g.get_seq() + 1);
+            g.set_seq(g.get_seq().wrapping_add(1));
             let _ = tx.send(Cmd::FilesRefresh { seq: g.get_seq() });
         }
     });
@@ -10368,20 +10378,37 @@ fn wire_callbacks(
     });
     ui.on_files_mkdir({
         let tx = tx.clone();
+        let ui = ui.as_weak();
+        let rc = _ctx.rc.clone();
         move || {
-            let _ = tx.send(Cmd::FilesMkdir);
+            let Some(ui) = ui.upgrade() else { return };
+            let (remote, path) = files_pos(&ui);
+            let _ = tx.send(Cmd::FilesMkdir {
+                remote,
+                path,
+                seq: ui.global::<FilesG>().get_seq(),
+                epoch: rc.epoch(),
+            });
         }
     });
     ui.on_files_del({
         let tx = tx.clone();
+        let rc = _ctx.rc.clone();
         let ui = ui.as_weak();
         move |i| {
-            // 确认已在 UI 层（ConfirmPop）完成
-            let row = ui
-                .upgrade()
-                .and_then(|ui| ui.global::<FilesG>().get_entries().row_data(i as usize));
-            let Some(row) = row else { return };
+            let Some(ui) = ui.upgrade() else { return };
+            let Some(target) = browser_target(&ui, &rc) else {
+                return;
+            };
+            let g = ui.global::<FilesG>();
+            if i < 0 || g.get_op_idx() != i || g.get_op_revision() != g.get_revision() {
+                return;
+            }
+            let Some(row) = g.get_entries().row_data(i as usize) else {
+                return;
+            };
             let _ = tx.send(Cmd::FilesDel {
+                target,
                 name: row.name.to_string(),
                 is_dir: row.is_dir,
             });
@@ -10487,15 +10514,17 @@ fn wire_callbacks(
     });
     ui.on_files_del_many({
         let tx = tx.clone();
+        let rc = _ctx.rc.clone();
         let ui = ui.as_weak();
         move || {
             let Some(ui) = ui.upgrade() else { return };
-            let items = checked_items(&ui);
-            if items.is_empty() {
+            let Some(target) = browser_target(&ui, &rc) else {
                 return;
+            };
+            let items = checked_items(&ui);
+            if !items.is_empty() {
+                let _ = tx.send(Cmd::FilesDelMany { target, items });
             }
-            // 确认框（FilesView 里的 delmp）已经在界面上点过，这里直接执行
-            let _ = tx.send(Cmd::FilesDelMany { items });
         }
     });
     // ---- 会话 18：本机窗格（双栏左半）----
@@ -10618,7 +10647,8 @@ fn wire_callbacks(
             let Some(ui) = ui.upgrade() else { return };
             let g = ui.global::<FilesG>();
             g.set_move_busy(true);
-            g.set_move_seq(g.get_move_seq() + 1);
+            g.set_move_ready(false);
+            g.set_move_seq(g.get_move_seq().wrapping_add(1));
             let _ = tx.send(Cmd::FilesMoveList {
                 path,
                 seq: g.get_move_seq(),
@@ -11800,96 +11830,6 @@ fn accent_rgb(cfg: &crate::config::AppConfig) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 缓存文件要连着「哪个内核给的」一起存。
-    ///
-    /// 只存清单的话，换成本地自选的 fork 之后，离线兜底会把官方版的类型表冒充成
-    /// fork 的类型表——用户看到的就是「换了内核，类型列表一个没变」。
-    #[test]
-    fn a_cache_from_another_kernel_is_not_served() {
-        let path = scratch_json("providers-cross-kernel");
-        let list = json!({"providers": [{"Name": "s3"}]});
-        assert!(save_providers_cache_at(&path, "managed||official", &list));
-
-        assert!(
-            load_providers_cache_at(&path, "managed||official").is_some(),
-            "同一个内核写的缓存要能用：离线时靠它建远程"
-        );
-        assert!(
-            load_providers_cache_at(&path, "managed|D:\\fork\\rclone.exe|official").is_none(),
-            "换了一个 exe 就不是同一个内核了，旧清单不能拿来充数"
-        );
-    }
-
-    /// 旧版本写下的缓存没有身份字段：整份当没有缓存。
-    ///
-    /// 一份不知道是谁给的类型表，比没有更危险——照它会建出一个当前内核不认识的远程。
-    #[test]
-    fn an_identity_less_cache_is_ignored() {
-        let path = scratch_json("providers-legacy-format");
-        std::fs::write(&path, r#"{"providers":[{"Name":"s3"}]}"#).unwrap();
-        assert!(load_providers_cache_at(&path, "managed||official").is_none());
-    }
-
-    /// 空清单不能覆盖一份好的兜底缓存。
-    #[test]
-    fn an_empty_list_never_overwrites_a_good_cache() {
-        let path = scratch_json("providers-empty-guard");
-        let good = json!({"providers": [{"Name": "s3"}]});
-        assert!(save_providers_cache_at(&path, "managed||official", &good));
-
-        assert!(!save_providers_cache_at(
-            &path,
-            "managed||official",
-            &json!({})
-        ));
-        assert!(!save_providers_cache_at(
-            &path,
-            "managed||official",
-            &json!({"providers": []})
-        ));
-        let kept = load_providers_cache_at(&path, "managed||official")
-            .expect("空结果不该把已经存好的清单冲掉");
-        assert_eq!(kept["providers"].as_array().map(|a| a.len()), Some(1));
-    }
-
-    /// 身份串跟着「托管与否 / 哪个 exe / 哪个渠道」走，不跟端口和 pid 走。
-    ///
-    /// 端口每次启动都变：把它写进身份，缓存就永远命中不了（每换一次内核都重新联网）。
-    #[test]
-    fn the_identity_follows_the_kernel_choice() {
-        let mut cfg = crate::config::AppConfig::default();
-        cfg.core.mode = "managed".to_string();
-        cfg.core.path = String::new();
-        cfg.core.flavor = "official".to_string();
-        let managed_official = providers_identity(&cfg);
-
-        let mut local = cfg.clone();
-        local.core.mode = "external".to_string();
-        local.core.path = " D:\\rclone\\rclone.exe ".to_string();
-        let local_extra = providers_identity(&local);
-        assert_ne!(managed_official, local_extra, "换成本地内核必须换身份");
-
-        let mut same_path_other_flavor = local.clone();
-        same_path_other_flavor.core.flavor = "extra".to_string();
-        assert_ne!(
-            providers_identity(&local),
-            providers_identity(&same_path_other_flavor),
-            "同一个 exe 换渠道也是换内核"
-        );
-
-        // 前后空白不该造出两个身份：同一份配置文件读两遍要得到同一个串。
-        let mut spaced = local.clone();
-        spaced.core.path = "D:\\rclone\\rclone.exe".to_string();
-        assert_eq!(providers_identity(&local), providers_identity(&spaced));
-    }
-
-    /// 一个不碰真实数据目录的临时文件名：每个用例一个，互不干扰。
-    fn scratch_json(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("rcgui-test-{}-{}", std::process::id(), tag));
-        std::fs::create_dir_all(&dir).expect("建临时目录");
-        dir.join("providers_cache.json")
-    }
 
     #[test]
     fn accent_rgb_matches_theme_palette() {

@@ -11,6 +11,31 @@ use crate::types::{parse_mounts, ConfigPaths, CoreStats, ListEntry, MountInfo, V
 use serde_json::{json, Value};
 use std::time::Duration;
 
+fn decode_listing(mut reply: Value) -> RcResult<Vec<ListEntry>> {
+    let invalid = || RcError::new(RcErrorKind::Decode, "operations/list", "invalid list");
+    match reply.as_object_mut().and_then(|obj| obj.remove("list")) {
+        // Some older endpoints encode an empty slice as null rather than [].
+        Some(Value::Null) => Ok(Vec::new()),
+        Some(list) => serde_json::from_value(list).map_err(|_| invalid()),
+        None => Err(invalid()),
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+
+    #[test]
+    fn empty_listing_is_not_an_unreadable_listing() {
+        for list in [json!({"list": []}), json!({"list": null})] {
+            assert!(decode_listing(list).unwrap().is_empty());
+        }
+        for list in [json!({}), json!({"list": {}}), json!({"list": [null]})] {
+            assert_eq!(decode_listing(list).unwrap_err().kind, RcErrorKind::Decode);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RcClient {
     http: reqwest::Client,
@@ -364,11 +389,7 @@ impl RcClient {
             params["options"] = opts;
         }
         let v = self.call("operations/list", &params).await?;
-        let list = v
-            .get("list")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(vec![]));
-        Ok(serde_json::from_value(list).unwrap_or_default())
+        decode_listing(v)
     }
 
     pub async fn mkdir(&self, fs: &str, remote: &str) -> RcResult<()> {

@@ -399,12 +399,7 @@ pub fn diagnostics_with(facts: RuntimeFacts) -> Result<serde_json::Value> {
         .unwrap_or_else(|| PathBuf::from("."));
     // 自定义路径无效时 `resolve` 报错而不是回落到随包/PATH（回落到别的内核会换掉
     // 用户特意指定的 fork），所以这里要把错误原样报出来，不能当成"没找到内核"。
-    let (located, resolve_error) = match core::resolve(
-        &cfg.core.path,
-        &exe_dir,
-        &data_dir,
-        cfg.core.has_managed_install(),
-    ) {
+    let (located, resolve_error) = match core::resolve(&cfg.core, &exe_dir, &data_dir) {
         Ok(l) => (l, None),
         Err(e) => (None, Some(crate::logging::redact(&format!("{e:#}")))),
     };
@@ -1050,6 +1045,7 @@ fn verdict_text(needs: bool, local: Option<&str>, remote: &str) -> &'static str 
     match local {
         None => "可以安装",
         Some(v) if core::newer_than(remote, v) => "有新版本",
+        Some(v) if core::newer_than(v, remote) => "渠道不同，需要重新下载",
         Some(_) => "版本号相同但渠道不同，需要重新下载",
     }
 }
@@ -1109,28 +1105,24 @@ fn core_status_report(json: bool) -> i32 {
     let cfg = config::load();
     let managed_exe = core::data_core_exe(&data_dir);
     let managed_version = core::probe_version(&managed_exe).ok();
-    let (in_use, in_use_version, in_use_source, resolve_error) = match core::resolve(
-        &cfg.core.path,
-        &exe_dir(),
-        &data_dir,
-        cfg.core.has_managed_install(),
-    ) {
-        Ok(Some(l)) => (
-            Some(mask_path(&l.exe)),
-            core::probe_version(&l.exe).ok(),
-            Some(l.source.label().to_string()),
-            None,
-        ),
-        Ok(None) => (None, None, None, None),
-        Err(e) => (
-            None,
-            None,
-            None,
-            Some(crate::logging::redact(&format!("{e:#}"))),
-        ),
-    };
+    let (in_use, in_use_version, in_use_source, resolve_error) =
+        match core::resolve(&cfg.core, &exe_dir(), &data_dir) {
+            Ok(Some(l)) => (
+                Some(mask_path(&l.exe)),
+                core::probe_version(&l.exe).ok(),
+                Some(l.source.label().to_string()),
+                None,
+            ),
+            Ok(None) => (None, None, None, None),
+            Err(e) => (
+                None,
+                None,
+                None,
+                Some(crate::logging::redact(&format!("{e:#}"))),
+            ),
+        };
     let flavor = cfg.core.normalized_flavor();
-    let recorded = cfg.core.recorded_flavor();
+    let recorded = cfg.core.recorded_flavor(&managed_exe);
     let custom = {
         let p = cfg.core.path.trim();
         if p.is_empty() {
@@ -1174,7 +1166,7 @@ fn core_status_report(json: bool) -> i32 {
     );
     println!("渠道: {}（{}）", flavor.label(), flavor.as_str());
     println!(
-        "上次安装版本: {}",
+        "上次握手版本: {}",
         if cfg.core.last_version.trim().is_empty() {
             "（没记录）"
         } else {
@@ -1220,7 +1212,7 @@ async fn core_check_async(flavor: core::Flavor, json: bool) -> i32 {
     let cfg = config::load();
     let exe = core::data_core_exe(&data_dir);
     let local = core::probe_version(&exe).ok();
-    let recorded = cfg.core.recorded_flavor();
+    let recorded = cfg.core.recorded_flavor(&exe);
     let info = match core::release_info(flavor).await {
         Ok(i) => i,
         Err(e) => {
@@ -1341,7 +1333,7 @@ async fn core_install_async(flavor: core::Flavor, json: bool, force: bool) -> i3
 
     let installed_exe = core::data_core_exe(&data_dir);
     let probed = core::probe_version(&installed_exe).ok();
-    let recorded = cfg.core.recorded_flavor();
+    let recorded = cfg.core.recorded_flavor(&installed_exe);
     let info = match core::release_info(flavor).await {
         Ok(i) => i,
         Err(e) => {
@@ -1353,6 +1345,17 @@ async fn core_install_async(flavor: core::Flavor, json: bool, force: bool) -> i3
         }
     };
     if !force && !core::needs_install(flavor, &info.version, probed.as_deref(), recorded) {
+        // 显式选择了已有的渠道，不下载也得让下次启动选它。
+        if cfg.core.flavor != flavor.as_str() {
+            cfg.core.flavor = flavor.as_str().to_string();
+            if let Err(e) = config::save(&cfg) {
+                eprintln!(
+                    "rcgui: 保存内核渠道失败：{}",
+                    crate::logging::redact(&format!("{e:#}"))
+                );
+                return EXIT_FAIL;
+            }
+        }
         if json {
             let v = serde_json::json!({
                 "schema": 1,
@@ -1380,7 +1383,7 @@ async fn core_install_async(flavor: core::Flavor, json: bool, force: bool) -> i3
         size.as_str()
     };
     eprintln!("正在下载 {} {}（{}）…", flavor.label(), info.tag, size_text);
-    let exe = match core::install_release(&target, &info).await {
+    let install = match core::install_release(&target, &info).await {
         Ok(p) => p,
         Err(e) => {
             eprintln!(
@@ -1394,11 +1397,12 @@ async fn core_install_async(flavor: core::Flavor, json: bool, force: bool) -> i3
     // 有进程正从旧内核运行时，Windows 允许把文件改名，却不允许删除被映射的文件，
     // 于是旧版本会留在 .bak 上。新文件照样生效，但那份占几十 MB，得说出来。
     let leftover = target.join(format!("{}.bak", core::CORE_EXE)).exists();
-    let version = core::probe_version(&exe).unwrap_or_else(|_| info.version.clone());
+    let exe = &install.exe;
+    let version = &install.version;
     // 文件已经就位。配置写不进去要单独报：否则下次启动还按旧渠道判断，
     // 用户会看到"装了又像是没装"。
     cfg.core.mode = "managed".to_string();
-    cfg.core.last_version = version.clone();
+    cfg.core.record_install(&install);
     cfg.core.flavor = flavor.as_str().to_string();
     let saved = config::save(&cfg);
     if json {
@@ -1407,13 +1411,13 @@ async fn core_install_async(flavor: core::Flavor, json: bool, force: bool) -> i3
             "installed": true,
             "flavor": flavor.as_str(),
             "version": version,
-            "exe": mask_str(&exe),
+            "exe": mask_str(exe),
             "config_saved": saved.is_ok(),
             "old_core_leftover": leftover,
         });
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
     } else {
-        println!("已装好 {} {}：{}", flavor.label(), version, mask_str(&exe));
+        println!("已装好 {} {}：{}", flavor.label(), version, mask_str(exe));
     }
     if leftover {
         eprintln!(

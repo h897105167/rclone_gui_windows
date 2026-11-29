@@ -247,7 +247,13 @@ jobs:
       - name: 取 upstream 内核
         run: ./scripts/fetch_core.ps1 -Force -Source upstream -Dest (Join-Path $env:RUNNER_TEMP 'rcgui-core-upstream')
 
-      # 只编译一次应用；两个档位都由正式的打包脚本生成并校验。
+      - name: 用两份真实内核验证托管选择
+        run: |
+          $env:RCGUI_TEST_CORE_EXTRA = Join-Path $env:RUNNER_TEMP 'rcgui-core-default/rclone.exe'
+          $env:RCGUI_TEST_CORE_OFFICIAL = Join-Path $env:RUNNER_TEMP 'rcgui-core-upstream/rclone.exe'
+          cargo test --locked -p rclone-gui resolve_uses_real_packaged_core_flavors -- --nocapture
+
+      # 只编译一次发布版本；两个档位都由正式的打包脚本生成并校验。
       - name: 编译并打包默认便携版
         id: portable-default
         run: ./scripts/build-release.ps1 -SkipInstaller -SkipPlugins -SkipCore -CoreDir (Join-Path $env:RUNNER_TEMP 'rcgui-core-default')

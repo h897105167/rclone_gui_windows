@@ -91,7 +91,7 @@ struct State {
     watchers: crate::sync_watch::Watchers,
     /// 上一次推给界面的同步行指纹，用来避免每秒重设 model 导致列表闪烁/丢选中。
     sync_fingerprint: String,
-    /// 内核安装/更新进度，避免同一个安装动作并发重入。
+    /// 启停、切换、安装和渠道更改使用同一个闸门。
     busy_core: bool,
     busy_store: bool,
     /// 最近一次查到的内核发行版信息（含校验值）。只存内存：查询结果会过期，
@@ -201,6 +201,43 @@ fn set_busy(ui: &Weak<MainWindow>, busy: bool) {
     with_ui(ui, move |u| {
         u.global::<MaintenanceG>().set_busy(busy);
     });
+}
+
+struct CoreBusy<'a> {
+    maint: &'a Maintenance,
+    ui: Option<&'a Weak<MainWindow>>,
+}
+
+impl<'a> CoreBusy<'a> {
+    fn acquire(ctx: &'a Ctx, ui: Option<&'a Weak<MainWindow>>) -> Option<Self> {
+        {
+            let mut state = ctx.maint.state();
+            if state.busy_core {
+                if let Some(ui) = ui {
+                    set_core_status(ui, t("内核操作已在进行中，请稍等"));
+                }
+                return None;
+            }
+            state.busy_core = true;
+        }
+        if let Some(ui) = ui {
+            set_busy(ui, true);
+        }
+        Some(Self {
+            maint: &ctx.maint,
+            ui,
+        })
+    }
+}
+
+impl Drop for CoreBusy<'_> {
+    fn drop(&mut self) {
+        let mut state = self.maint.state();
+        state.busy_core = false;
+        if let Some(ui) = self.ui {
+            set_busy(ui, false);
+        }
+    }
 }
 
 /// 把 `cfg` 里与维护页相关的设置灌进界面。启动时调一次，保存后不用再调。
@@ -361,36 +398,6 @@ fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// 用户装过托管内核、这次却没用到数据目录那份时，把原因写进日志。
-///
-/// 界面上只会显示"找到的内核来自程序目录 core/"，看的人无法分辨是没装过、还是装过
-/// 却用不上；两种情况都该留一条可查的记录：文件没了（被删、被安全软件清掉），或者
-/// 文件在但跑不起来（下载被截断、被杀软换成空壳）。
-fn note_managed_skipped(core_cfg: &crate::config::CoreCfg, located: &core::Located) {
-    if !core_cfg.has_managed_install()
-        || core_cfg.normalized_mode() != "managed"
-        || !core_cfg.path.trim().is_empty()
-        || matches!(located.source, core::Source::DataDir)
-    {
-        return;
-    }
-    let data_exe = core::data_core_exe(&crate::config::data_dir());
-    let why = if data_exe.is_file() {
-        "文件还在但跑不起来（下载不完整或被安全软件改坏）"
-    } else {
-        "文件不存在（被删除或被安全软件清掉）"
-    };
-    crate::logging::event(
-        "warn",
-        "core",
-        &format!(
-            "已装过的托管内核用不上，回落到{}：{}；{why}",
-            located.source.label(),
-            data_exe.display()
-        ),
-    );
-}
-
 /// 内核状态串：来源 + 版本 + 在跑还是停了。界面就靠这一行判断"到底有没有内核"。
 pub fn core_status_text(ctx: &Arc<Ctx>) -> String {
     let phase = ctx.maint.core.phase();
@@ -399,12 +406,7 @@ pub fn core_status_text(ctx: &Arc<Ctx>) -> String {
     }
     let cfg = ctx.cfg.lock().unwrap().clone();
     let data = crate::config::data_dir();
-    match core::resolve(
-        &cfg.core.path,
-        &exe_dir(),
-        &data,
-        cfg.core.has_managed_install(),
-    ) {
+    match core::resolve(&cfg.core, &exe_dir(), &data) {
         Ok(Some(located)) => {
             let version =
                 core::probe_version(&located.exe).unwrap_or_else(|_| t("版本未知").to_string());
@@ -448,12 +450,7 @@ pub async fn start_managed_core(ctx: &Arc<Ctx>) -> Option<String> {
         return None;
     }
     let data = crate::config::data_dir();
-    let located = match core::resolve(
-        &cfg.core.path,
-        &exe_dir(),
-        &data,
-        cfg.core.has_managed_install(),
-    ) {
+    let located = match core::resolve(&cfg.core, &exe_dir(), &data) {
         Ok(Some(l)) => l,
         Ok(None) => {
             return Some(
@@ -462,7 +459,6 @@ pub async fn start_managed_core(ctx: &Arc<Ctx>) -> Option<String> {
         }
         Err(e) => return Some(e.to_string()),
     };
-    note_managed_skipped(&cfg.core, &located);
     if let Err(e) = std::fs::create_dir_all(core::data_core_dir(&data)) {
         return Some(f("无法创建内核目录：{}", &[&e]));
     }
@@ -553,12 +549,7 @@ pub async fn handle(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, action: &str, id: &st
 async fn core_detect(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
     let cfg = ctx.cfg.lock().unwrap().clone();
     let data = crate::config::data_dir();
-    let text = match core::resolve(
-        &cfg.core.path,
-        &exe_dir(),
-        &data,
-        cfg.core.has_managed_install(),
-    ) {
+    let text = match core::resolve(&cfg.core, &exe_dir(), &data) {
         Ok(Some(l)) => {
             let version = core::probe_version(&l.exe).unwrap_or_else(|_| t("版本未知").to_string());
             f(
@@ -578,29 +569,19 @@ async fn core_detect(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
 /// 只查询、不下载：一次下载是 30MB 流量加几秒钟，用户在设置页点"检查更新"时
 /// 还不想让它悄悄落盘。查到的东西留在内存里，重启后必须重新查。
 async fn core_check(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
-    {
-        let mut st = ctx.maint.state();
-        if st.busy_core {
-            set_core_status(ui, t("内核操作已在进行中，请稍等"));
-            return;
-        }
-        st.busy_core = true;
-    }
-    set_busy(ui, true);
-    let (flavor, installed) = {
-        let cfg = ctx.cfg.lock().unwrap();
-        (cfg.core.normalized_flavor(), cfg.core.last_version.clone())
+    let Some(_busy) = CoreBusy::acquire(ctx, Some(ui)) else {
+        return;
     };
+    let core_cfg = ctx.cfg.lock().unwrap().core.clone();
+    let flavor = core_cfg.normalized_flavor();
+    let exe = core::data_core_exe(&crate::config::data_dir());
+    let installed = core::probe_version(&exe).ok();
+    let recorded = core_cfg.recorded_flavor(&exe);
     set_core_status(ui, f("正在查询{}的最新版本…", &[&flavor.label()]));
     let result = core::release_info(flavor).await;
-    {
-        let mut st = ctx.maint.state();
-        st.busy_core = false;
-        if let Ok(info) = &result {
-            st.core_release = Some(info.clone());
-        }
+    if let Ok(info) = &result {
+        ctx.maint.state().core_release = Some(info.clone());
     }
-    set_busy(ui, false);
     match result {
         Ok(info) => {
             let size = if info.size_text().is_empty() {
@@ -608,17 +589,16 @@ async fn core_check(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
             } else {
                 info.size_text()
             };
-            let local = if installed.trim().is_empty() {
-                t("尚未安装").to_string()
-            } else {
-                installed.clone()
-            };
-            let verdict = if installed.trim().is_empty() {
-                t("可以安装").to_string()
-            } else if core::newer_than(&info.version, &installed) {
-                t("有新版本").to_string()
-            } else {
-                t("已是最新").to_string()
+            let local = installed.as_deref().unwrap_or(t("尚未安装"));
+            let verdict = match installed.as_deref() {
+                None => t("可以安装"),
+                Some(version)
+                    if recorded.unwrap_or_else(|| core::Flavor::of_version(version)) != flavor =>
+                {
+                    t("渠道不同，需要重新下载")
+                }
+                Some(version) if core::newer_than(&info.version, version) => t("有新版本"),
+                Some(_) => t("已是最新"),
             };
             crate::logging::event(
                 "info",
@@ -656,42 +636,37 @@ async fn core_check(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
 
 /// 切换下载渠道（原版 / 增强版）。只决定"以后下载哪个"，不动已经装好的内核。
 async fn core_flavor(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, id: &str) {
-    let want = core::Flavor::parse(id);
-    let (mode, custom, explicit, running, recorded, last_version) = {
-        let cfg = ctx.cfg.lock().unwrap();
-        (
-            cfg.core.normalized_mode(),
-            cfg.core.path.trim().to_string(),
-            cfg.core.flavor.trim().to_string(),
-            ctx.maint.core.is_running(),
-            cfg.core.recorded_flavor(),
-            cfg.core.last_version.clone(),
-        )
+    let Some(_busy) = CoreBusy::acquire(ctx, Some(ui)) else {
+        return;
     };
-    // 本机那份是哪个渠道：配置里记过就信记录，没记过就按版本串推（老配置）。
-    let installed_flavor = recorded.or_else(|| {
-        if last_version.trim().is_empty() {
-            None
-        } else {
-            Some(core::Flavor::of_version(&last_version))
-        }
+    let want = core::Flavor::parse(id);
+    let before = ctx.cfg.lock().unwrap().core.clone();
+    let mode = before.normalized_mode();
+    let custom = before.path.trim();
+    let running = ctx.maint.core.is_running();
+    let data_exe = core::data_core_exe(&crate::config::data_dir());
+    let installed_flavor = core::probe_version(&data_exe).ok().map(|version| {
+        before
+            .recorded_flavor(&data_exe)
+            .unwrap_or_else(|| core::Flavor::of_version(&version))
     });
-    // 同版本换渠道也算换：`1.76.0` 与 `1.76.0-extra` 数字段一样、二进制不一样。
     let switching_binary = installed_flavor.is_some_and(|f| f != want);
-    if want.as_str() == explicit {
-        // 点自己已经选中的那个：不写盘、不警告，只把状态行说清楚。
-        set_core_status(ui, f("已经使用{}", &[&want.label()]));
+    if want.as_str() == before.flavor.trim() {
+        set_core_status(ui, f("已选择{}", &[&want.label()]));
         return;
     }
     {
         let mut cfg = ctx.cfg.lock().unwrap();
-        cfg.core.flavor = want.as_str().to_string();
-        if let Err(e) = crate::config::save(&cfg) {
+        let mut next = cfg.clone();
+        next.core.flavor = want.as_str().to_string();
+        if let Err(e) = crate::config::save(&next) {
             crate::logging::event("error", "core", &format!("保存内核渠道失败：{e}"));
             set_core_status(ui, f("保存内核渠道失败：{}", &[&e]));
             return;
         }
+        cfg.core = next.core;
     }
+    ctx.maint.state().core_release = None;
     with_ui(ui, move |u| {
         u.global::<MaintenanceG>()
             .set_core_flavor(want.as_str().into());
@@ -749,19 +724,23 @@ async fn core_flavor(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, id: &str) {
     }
 }
 
-/// 把「换内核」接到真实的进程与配置上。
-///
-/// 顺序与责任链在 [`crate::kernel_switch`] 里，这里只提供动手的那几个动作。
+/// 把切换顺序接到实际进程、配置与仪表盘。
 struct LiveCore {
     ctx: Arc<Ctx>,
+    ui: Weak<MainWindow>,
+    previous: Option<core::StartSpec>,
+    external_live: bool,
+    attempted_owned_handshake: bool,
 }
 
 #[async_trait::async_trait]
 impl crate::kernel_switch::Backend for LiveCore {
-    /// 只停我们自己拉起来的那个：`Core::stop` 杀的是自己的 pid 句柄，
-    /// 用户手开的 rclone 不在这个句柄里，所以这里不存在误杀。
-    fn stop(&mut self) {
-        self.ctx.maint.core.stop();
+    async fn stop(&mut self) {
+        // 停止仅作用于保存的子进程句柄；外部会话即使需要重连也不停止对端。
+        if self.attempted_owned_handshake || self.ctx.maint.core.pid().is_some() {
+            stop_owned_core(&self.ctx, &self.ui).await;
+            self.attempted_owned_handshake = false;
+        }
     }
 
     fn running(&mut self) -> bool {
@@ -769,58 +748,91 @@ impl crate::kernel_switch::Backend for LiveCore {
     }
 
     async fn commit(&mut self, path: &str) -> Result<(), String> {
-        let saved = {
-            let mut cfg = self.ctx.cfg.lock().unwrap();
-            if path.is_empty() {
-                // 改用托管：手填的路径记进备选，文件原地留着。
-                cfg.core.adopt_managed();
-            } else {
-                cfg.core.mode = "managed".to_string();
-                cfg.core.path = path.to_string();
-            }
-            crate::config::save(&cfg)
-        };
-        saved.map_err(|e| e.to_string())
+        let mut cfg = self.ctx.cfg.lock().unwrap();
+        let mut next = cfg.clone();
+        if path.is_empty() {
+            next.core.adopt_managed();
+        } else {
+            next.core.mode = "managed".to_string();
+            next.core.path = path.to_string();
+        }
+        crate::config::save(&next).map_err(|e| e.to_string())?;
+        cfg.core = next.core;
+        Ok(())
     }
 
-    async fn start(&mut self) -> String {
-        // 这句话不参与判定：`start_managed_core` 把失败原因也包在 `Some` 里。
-        start_managed_core(&self.ctx).await.unwrap_or_default()
-    }
-
-    fn alive(&mut self) -> bool {
-        self.ctx.maint.core.is_running()
-    }
-
-    async fn live(&mut self) -> bool {
-        crate::handshake_live(&self.ctx).await
+    async fn start_candidate(&mut self) -> Result<(), String> {
+        let note = start_managed_core(&self.ctx).await;
+        if !self.ctx.maint.core.is_running() {
+            return Err(note.unwrap_or_else(|| t("没有找到可以启动的内核").to_string()));
+        }
+        self.attempted_owned_handshake = true;
+        if crate::handshake_live(&self.ctx).await && self.ctx.maint.core.is_running() {
+            return Ok(());
+        }
+        Err(self
+            .ctx
+            .rc
+            .last_error()
+            .await
+            .unwrap_or_else(|| t("内核进程在跑，但握手没成功").to_string()))
     }
 
     async fn restore(&mut self, before: crate::kernel_switch::Snapshot) -> Result<(), String> {
-        let saved = {
-            let mut cfg = self.ctx.cfg.lock().unwrap();
-            cfg.core.mode = before.mode;
-            cfg.core.path = before.path;
-            crate::config::save(&cfg)
-        };
-        saved.map_err(|e| e.to_string())
+        let mut cfg = self.ctx.cfg.lock().unwrap();
+        if cfg.core.mode == before.mode
+            && cfg.core.path == before.path
+            && cfg.core.kept_paths == before.kept_paths
+        {
+            // 保存候选失败时配置没变，不重复写盘。
+            return Ok(());
+        }
+        cfg.core.mode = before.mode;
+        cfg.core.path = before.path;
+        cfg.core.kept_paths = before.kept_paths;
+        crate::config::save(&cfg).map_err(|e| e.to_string())
+    }
+
+    async fn recover(&mut self) -> bool {
+        if let Some(spec) = &self.previous {
+            if let Err(e) = self.ctx.maint.core.start(spec) {
+                crate::logging::event("warn", "core", &format!("恢复旧内核失败：{e}"));
+                return false;
+            }
+            self.ctx.maint.engine.on_core_started();
+            self.attempted_owned_handshake = true;
+            crate::handshake_live(&self.ctx).await && self.ctx.maint.core.is_running()
+        } else if self.external_live {
+            self.ctx.rc.is_live() || crate::handshake_live(&self.ctx).await
+        } else {
+            false
+        }
     }
 }
 
-/// 换内核：真的停掉旧的、写配置、起新的、连不上就退回去。
-///
-/// `want` 为空串表示「交回托管，由程序自己找」。
-///
-/// 与单纯的「保存」不同，这条路径会中断正在跑的传输与挂载——这是换内核的必然代价，
-/// 所以界面上那两个按钮的文案都写明了后果。失败一律落回一个能用的状态：旧配置退回去、
-/// 旧内核重新起起来，然后如实说明。
-async fn core_switch(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, want: &str) -> bool {
-    if ctx.maint.state().busy_core {
-        set_core_status(ui, t("内核操作已在进行中，请稍等"));
-        return false;
-    }
-    let want = want.trim().to_string();
-    if !want.is_empty() && !Path::new(&want).is_file() {
+/// 换内核：停旧的、写配置、验证新内核，失败时恢复切换前的配置和连接。
+async fn core_switch(
+    ctx: &Arc<Ctx>,
+    ui: &Weak<MainWindow>,
+    want: &str,
+) -> Option<crate::kernel_switch::Verdict> {
+    let _busy = CoreBusy::acquire(ctx, Some(ui))?;
+    core_switch_locked(ctx, ui, want).await
+}
+
+/// 调用方持有内核操作闸门直到切换结束。
+async fn core_switch_locked(
+    ctx: &Arc<Ctx>,
+    ui: &Weak<MainWindow>,
+    want: &str,
+) -> Option<crate::kernel_switch::Verdict> {
+    use crate::kernel_switch::{Snapshot, Verdict};
+
+    let want = want.trim();
+    if !want.is_empty()
+        && !Path::new(want).is_file()
+        && !Path::new(want).join(core::CORE_EXE).is_file()
+    {
         set_core_status(
             ui,
             f(
@@ -828,36 +840,58 @@ async fn core_switch(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, want: &str) -> bool 
                 &[&want],
             ),
         );
-        return false;
+        return None;
     }
-    let before = {
+    let (before, old_external) = {
         let cfg = ctx.cfg.lock().unwrap();
-        crate::kernel_switch::Snapshot {
-            mode: cfg.core.normalized_mode().to_string(),
-            path: cfg.core.path.trim().to_string(),
-        }
+        (
+            Snapshot {
+                mode: cfg.core.mode.clone(),
+                path: cfg.core.path.clone(),
+                kept_paths: cfg.core.kept_paths.clone(),
+            },
+            cfg.core.normalized_mode() == "external",
+        )
     };
-    // 换内核 = 换一组远程类型：旧内核的提供商清单立刻作废，
-    // 正在飞的那次抓取也会因为 epoch 变了而落不进来。
-    crate::reset_providers_cache(ctx);
-    let was_running = ctx.maint.core.is_running();
+    let previous = ctx.maint.core.running_spec();
+    let external_live = old_external && ctx.rc.is_live();
     set_core_status(
         ui,
-        if was_running {
+        if previous.is_some() {
             t("正在切换内核：先停掉现在这个（挂载与传输会中断），再启动新的…")
         } else {
             t("正在启动内核…")
         },
     );
-    let mut backend = LiveCore { ctx: ctx.clone() };
-    let verdict = crate::kernel_switch::run(&mut backend, before, &want).await;
-    match verdict {
-        crate::kernel_switch::Verdict::Connected => {
+    let mut backend = LiveCore {
+        ctx: ctx.clone(),
+        ui: ui.clone(),
+        previous,
+        external_live,
+        attempted_owned_handshake: false,
+    };
+    let verdict = crate::kernel_switch::run(&mut backend, before, want).await;
+    crate::apply_current_connection(ctx, ui).await;
+
+    // 失败时也写回实际保留的路径，不能把回退误显示成改用托管成功。
+    let actual_path = ctx.cfg.lock().unwrap().core.path.clone();
+    with_ui(ui, move |u| {
+        u.global::<MaintenanceG>().set_core_path(actual_path.into());
+    });
+    if matches!(&verdict, Verdict::Connected | Verdict::KeptOld(_)) {
+        if ctx.maint.core.is_running() {
             ctx.maint.state().core_watch = CoreWatch {
                 started_at: Some(Instant::now()),
                 ..CoreWatch::default()
             };
             set_core_retry_needed(ui, false);
+            // 新进程有新的作业号；回滚重启也需要恢复挂载与服务。外部未被停止，不重放。
+            crate::spawn_restore(ctx, ui);
+        }
+        queue_state_refresh(ctx, ui);
+    }
+    match &verdict {
+        Verdict::Connected => {
             set_core_status(
                 ui,
                 if want.is_empty() {
@@ -866,57 +900,38 @@ async fn core_switch(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, want: &str) -> bool 
                     f("已切换到 {}，并已连上。", &[&want])
                 },
             );
-            crate::logging::event(
-                "info",
-                "core",
-                &format!(
-                    "内核已切换并连上：{}",
-                    if want.is_empty() {
-                        "托管"
-                    } else {
-                        want.as_str()
-                    }
-                ),
-            );
-            // 换了一组作业号、换了一个进程：挂载与 serve 要重新报给新内核。
-            crate::spawn_restore(ctx, ui);
             crate::toast(ui, 1, t("内核已切换并连上。"));
         }
-        crate::kernel_switch::Verdict::KeptOld => {
-            set_core_status(ui, t("新的内核没能连上，已退回并重新启动原来的内核。"));
+        Verdict::KeptOld(why) => {
+            set_core_status(
+                ui,
+                format!("{} {why}", t("换内核没成功：已经退回原来的内核。")),
+            );
             crate::toast(ui, 2, t("换内核没成功：已经退回原来的内核。"));
         }
-        crate::kernel_switch::Verdict::Degraded(why) => {
-            set_core_status(ui, f("换内核没成功：{}", &[&why]));
-            note_core_failure(ctx, ui, &why);
+        Verdict::Degraded(why) => {
+            note_core_failure(ctx, ui, why);
+            set_core_status(ui, f("换内核没成功：{}", &[why]));
         }
     }
-    refresh_core_status(ctx, ui);
-    // 内核换了，远程类型就换了：把「新建远程」的下拉按新内核重排。
     crate::refresh_remote_types(ctx, ui).await;
-    true
+    Some(verdict)
 }
 
 /// 改用托管内核：把手填的路径收进备选，并真的切过去。
 async fn core_adopt_managed(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
-    if !core_switch(ctx, ui, "").await {
-        return;
-    }
-    let kept = {
-        let cfg = ctx.cfg.lock().unwrap();
-        cfg.core.kept_paths.first().cloned()
-    };
-    with_ui(ui, |u| {
-        let g = u.global::<MaintenanceG>();
-        g.set_core_path("".into());
-    });
-    if let Some(p) = kept {
+    let custom = ctx.cfg.lock().unwrap().core.path.trim().to_string();
+    if matches!(
+        core_switch(ctx, ui, "").await,
+        Some(crate::kernel_switch::Verdict::Connected)
+    ) && !custom.is_empty()
+    {
         crate::toast(
             ui,
             1,
             f(
                 "已改用托管内核；原内核 {} 保留在原处（记进备选，不删文件）",
-                &[&p],
+                &[&custom],
             ),
         );
     }
@@ -955,23 +970,15 @@ fn restart_outcome<'a>(started: Option<&'a str>, running: bool, live: bool) -> R
 /// 三条不做的事：外部模式不下载（那台 rclone 不是我们的）、用户手填的内核路径不覆盖
 /// （那是他特意挑的 fork）、同版本且能跑的 exe 不重下（30MB 换不来任何东西）。
 async fn core_install(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
-    {
-        let mut st = ctx.maint.state();
-        if st.busy_core {
-            set_core_status(ui, t("内核操作已在进行中，请稍等"));
-            return;
-        }
-        st.busy_core = true;
-    }
-    set_busy(ui, true);
+    let Some(_busy) = CoreBusy::acquire(ctx, Some(ui)) else {
+        return;
+    };
     let data = crate::config::data_dir();
     let target = core::data_core_dir(&data);
     // 安装目录由数据目录拼出来，正常情况下不会有问题；但这条路径是唯一会把 rclone.exe
     // 覆盖到别处的地方（相对路径、`..` 都能让它指到别处）。先验证再下载，别等下载完了
     // 才发现目录不合法。
     if let Err(e) = core::guard_target_dir(&target) {
-        ctx.maint.state().busy_core = false;
-        set_busy(ui, false);
         set_core_status(ui, f("内核安装目录不可用：{}", &[&e]));
         crate::logging::event("error", "core", &format!("安装目录被拒绝：{e}"));
         refresh_core_status(ctx, ui);
@@ -988,8 +995,6 @@ async fn core_install(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
     // 外部模式只连别人跑着的 rclone：替换本地 exe 对那个进程毫无影响，只会让人
     // 以为自己连的那份被换掉了。
     if mode != "managed" {
-        ctx.maint.state().busy_core = false;
-        set_busy(ui, false);
         set_core_status(ui, t("当前是外部模式，不会下载或替换内核"));
         crate::toast(
             ui,
@@ -1002,8 +1007,6 @@ async fn core_install(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
     // fork，用下载来的版本盖掉等于把选择丢了。要换只有一条明路：「改用托管内核」那一下
     // 先把路径收进备选（文件不动），下一次点这里才轮到我们下载替换。
     if !custom.is_empty() {
-        ctx.maint.state().busy_core = false;
-        set_busy(ui, false);
         set_core_status(
             ui,
             f(
@@ -1022,8 +1025,6 @@ async fn core_install(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
     let info = match core::release_info(flavor).await {
         Ok(i) => i,
         Err(e) => {
-            ctx.maint.state().busy_core = false;
-            set_busy(ui, false);
             crate::logging::event("error", "core", &format!("查询内核版本失败：{e}"));
             set_core_status(ui, f("查询内核版本失败：{}", &[&e]));
             crate::toast(ui, 2, t("查不到最新内核，请检查网络或稍后再试"));
@@ -1036,10 +1037,19 @@ async fn core_install(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
     // 看渠道：`1.76.0` 与 `1.76.0-extra` 数字段一样、二进制不一样，换渠道必须重下。
     let installed_exe = core::data_core_exe(&data);
     let probed = core::probe_version(&installed_exe).ok();
-    let recorded = ctx.cfg.lock().unwrap().core.recorded_flavor();
+    let core_cfg = ctx.cfg.lock().unwrap().core.clone();
+    let recorded = core_cfg.recorded_flavor(&installed_exe);
     if !core::needs_install(flavor, &info.version, probed.as_deref(), recorded) {
-        ctx.maint.state().busy_core = false;
-        set_busy(ui, false);
+        // 期望的渠道可能早已装好，只是旧进程还在用另一份 exe。
+        if let (Some(running), Ok(Some(selected))) = (
+            ctx.maint.core.running_spec(),
+            core::resolve(&core_cfg, &exe_dir(), &data),
+        ) {
+            if running.exe != selected.exe {
+                let _ = core_switch_locked(ctx, ui, "").await;
+                return;
+            }
+        }
         set_core_status(
             ui,
             f(
@@ -1056,10 +1066,7 @@ async fn core_install(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
     // 文件，而且规则是永不结束不是自己启动的进程）。
     let was_running = ctx.maint.core.is_running();
     if was_running {
-        ctx.maint.core.stop();
-        // 端口随刚才那个进程一起消失。留着它当"上次快照"，用户会一直看到
-        // "已断开（显示的是上次快照）"和一个再也不会应答的端口。
-        forget_core_endpoint(ctx, ui, Some(t("正在更换内核，下载完成后会自动重新连接"))).await;
+        stop_owned_core(ctx, ui).await;
     }
     let size = if info.size_text().is_empty() {
         t("大小未知").to_string()
@@ -1082,19 +1089,18 @@ async fn core_install(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
         },
     );
     let result = core::install_release(&target, &info).await;
-    ctx.maint.state().busy_core = false;
-    set_busy(ui, false);
     match result {
-        Ok(exe) => {
-            let v = core::probe_version(&exe).unwrap_or_else(|_| info.version.clone());
+        Ok(install) => {
+            let exe = &install.exe;
+            let v = &install.version;
             {
                 let mut cfg = ctx.cfg.lock().unwrap();
-                // 装了就用这个：把模式切回 managed，否则用户装了内核却还是连外部实例。
-                cfg.core.mode = "managed".to_string();
-                cfg.core.last_version = v.clone();
-                // 渠道写成显式值：以后即使 last_version 被清掉也不会退回推断。
+                cfg.core.record_install(&install);
                 cfg.core.flavor = flavor.as_str().to_string();
-                let _ = crate::config::save(&cfg);
+                if let Err(e) = crate::config::save(&cfg) {
+                    crate::logging::event("error", "core", &format!("保存内核安装记录失败：{e}"));
+                    crate::toast(ui, 2, f("保存内核安装记录失败：{}", &[&e]));
+                }
             }
             let channel = flavor.as_str();
             with_ui(ui, move |u| {
@@ -1128,6 +1134,8 @@ async fn core_install(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
                     .unwrap_or_default();
                 match restart_outcome(started.as_deref(), running, live) {
                     RestartOutcome::Connected => {
+                        crate::spawn_restore(ctx, ui);
+                        crate::refresh_remote_types(ctx, ui).await;
                         set_core_status(
                             ui,
                             f(
@@ -1169,20 +1177,23 @@ async fn core_install(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
     refresh_core_status(ctx, ui);
 }
 
-/// 我们自己停掉了内核：那个随机端口跟着进程一起没了，别再留着它当"上次快照"。
-///
-/// 只在自己拥有的子进程被停掉之后调用。外部实例是别人的进程，它的连接状态
-/// 以及快照都不该因为这里的一个动作被抹掉。
-///
-/// `hint` 会被当成这条连接状态的失败原因：忘掉端点后状态是「未连接」、错误为空，
-/// 光看仪表盘分不清是「正在换内核」还是「又出故障了」，所以由调用方给一句话。
-async fn forget_core_endpoint(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, hint: Option<&str>) {
-    ctx.rc.forget().await;
-    let mut view = crate::snapshot_view(ctx).await;
-    if let Some(hint) = hint {
-        view.error = hint.to_string();
+/// 自家子进程停止时使其连接失效。与握手共用闸门，避免发布已停止的会话。
+async fn stop_owned_core(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
+    {
+        let _gate = ctx.connect_gate.lock().await;
+        ctx.maint.core.stop();
+        ctx.rc.forget().await;
+        crate::reset_providers_cache(ctx);
     }
-    crate::apply_conn_view(ui, view);
+    crate::apply_current_connection(ctx, ui).await;
+}
+
+fn queue_state_refresh(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
+    let ctx = ctx.clone();
+    let ui = ui.clone();
+    tokio::spawn(async move {
+        crate::refresh::refresh_state(&ctx, &ui, true).await;
+    });
 }
 
 /// 换了一次内核（新进程、新端口、新随机凭据）之后，用**它自己的**地址重新握手。
@@ -1224,11 +1235,7 @@ async fn reconnect_after_core_change(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) -> b
         // 仪表盘已经指向新端口，但远程列表、挂载、任务还是旧内核那一份。
         // 这里主动拉一次（force）：等下一跳轮询不可靠——轮询有「内容没变就不重绘」
         // 的闸门，取数失败时还会沿用旧快照，界面就停在上一代内核的数据上。
-        let ctx2 = ctx.clone();
-        let ui2 = ui.clone();
-        tokio::spawn(async move {
-            crate::refresh::refresh_state(&ctx2, &ui2, true).await;
-        });
+        queue_state_refresh(ctx, ui);
         crate::logging::event("info", "core", &format!("内核换代后已重新连接：{endpoint}"));
     } else {
         crate::logging::event("warn", "core", &format!("内核换代后没能连上：{endpoint}"));
@@ -1237,6 +1244,9 @@ async fn reconnect_after_core_change(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) -> b
 }
 
 async fn core_start(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
+    let Some(_busy) = CoreBusy::acquire(ctx, Some(ui)) else {
+        return;
+    };
     if ctx.maint.core.is_running() {
         set_core_status(ui, t("内核已经在运行"));
         return;
@@ -1257,14 +1267,12 @@ async fn core_start(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
 }
 
 async fn core_stop(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
-    let was = ctx.maint.core.is_running();
+    let Some(_busy) = CoreBusy::acquire(ctx, Some(ui)) else {
+        return;
+    };
+    let was = ctx.maint.core.pid().is_some();
     if was {
-        ctx.maint.core.stop();
-        // 停掉自己起的进程后那个端口就没了，把端点一起忘掉；否则界面会一直显示
-        // "已断开（显示的是上次快照）"配一个再也不会应答的端口。
-        // 外部实例不在这里：它没被我们停，连接状态一个字都不动。
-        // 用户自己点的停止，不需要额外解释，因此不给提示语。
-        forget_core_endpoint(ctx, ui, None).await;
+        stop_owned_core(ctx, ui).await;
     }
     set_core_status(
         ui,
@@ -1290,7 +1298,7 @@ async fn core_save(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
         set_core_status(ui, t("读取界面设置失败"));
         return;
     };
-    core_switch(ctx, ui, &path).await;
+    let _ = core_switch(ctx, ui, &path).await;
 }
 
 // ── 应用更新 ──
@@ -2151,6 +2159,9 @@ async fn diagnostics(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
 ///   值守这时候插一手只会把它刚起的进程杀掉；
 /// - 连续三次起不来就停手，状态行留原因，界面上出现「重试启动内核」。
 async fn supervise_core(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
+    let Some(_busy) = CoreBusy::acquire(ctx, None) else {
+        return;
+    };
     if ctx.cfg.lock().unwrap().core.normalized_mode() != "managed" {
         return;
     }
@@ -2160,6 +2171,7 @@ async fn supervise_core(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
         crate::logging::event("warn", "core", &reason);
         // 只标记失效、保留上次快照：进程没了不等于数据没了。
         ctx.rc.set_disconnected(Some(reason.clone())).await;
+        crate::apply_current_connection(ctx, ui).await;
         let ran_long = {
             let mut st = ctx.maint.state();
             let long = st
@@ -2198,7 +2210,7 @@ async fn supervise_core(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
 
     let due = {
         let st = ctx.maint.state();
-        if st.core_watch.gave_up || st.busy_core {
+        if st.core_watch.gave_up {
             return;
         }
         let now = Instant::now();
@@ -2222,6 +2234,7 @@ async fn attempt_core_start(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
     } else {
         false
     };
+    crate::apply_current_connection(ctx, ui).await;
     match restart_outcome(started.as_deref(), running, live) {
         RestartOutcome::Connected => {
             {
@@ -2286,6 +2299,9 @@ fn note_core_failure(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, why: &str) {
 /// 这不是把手动启停放回来——运维权仍在值守手里，这个按钮只在值守放弃之后出现，
 /// 让用户在换路径、插回移动硬盘、关掉杀软之后能叫它再试，而不必重开程序。
 async fn core_retry(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
+    let Some(_busy) = CoreBusy::acquire(ctx, Some(ui)) else {
+        return;
+    };
     {
         let mut st = ctx.maint.state();
         st.core_watch = CoreWatch::default();
@@ -2869,7 +2885,7 @@ mod tests {
     fn installing_a_core_reconnects_instead_of_leaving_the_old_endpoint() {
         let body = core_install_body();
         assert!(
-            body.contains("forget_core_endpoint("),
+            body.contains("stop_owned_core(ctx, ui)") && body.contains("ctx.rc.forget()"),
             "停掉自家内核后要先忘掉旧端点，否则界面一直显示那个已经不存在的端口"
         );
         assert!(
@@ -2890,7 +2906,7 @@ mod tests {
     fn install_never_touches_a_kernel_it_does_not_own() {
         let body = core_install_body();
         let stop = body
-            .find("ctx.maint.core.stop()")
+            .find("stop_owned_core(ctx, ui)")
             .expect("core_install 里应该有停内核那一步");
         let external = body
             .find("当前是外部模式，不会下载或替换内核")

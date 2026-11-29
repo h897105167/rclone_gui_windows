@@ -116,17 +116,9 @@ fn d_unit() -> i32 {
 ///   退出时只关自己启动的那个进程。
 /// - `"external"`：用户已经有一个 rclone 在跑，程序只连接、不启动、不停止、不重启它。
 ///
-/// `path` 是用户指定的内核可执行文件。查找顺序是 **`path` → 数据目录 `core/` 里
-/// 用户明确装过的那份 → 程序同级 `core/` 与数据目录 `core/` 中版本较新的那个 →
-/// `PATH`**：显式填的路径排在最前，因为官方 rclone 缺少某些 fork 才有的后端
-/// （例如 `teldrive`），插件随包部署的 fork 一旦被同级目录里的官方 exe 盖住，
-/// 用户设的路径就永远不生效——「设置存在但不生效」比没有设置更糟。
-///
-/// 第二档看 [`CoreCfg::has_managed_install`]：装过就稳定用装的那份，不再比版本。
-/// 版本号比不出渠道（`v1.77.0-extra` 的数字比 `v1.76.0` 大，但用户要的是原版），
-/// 而每次换便携包都重新比版本，等于让随包那份在用户不知情时把渠道改回去。
-/// 一份都没装过（老配置、第一次运行）时才退回按版本比较，新者胜；两边都探测不出
-/// （例如跑不起来）时选数据目录那份，好让下一次内核更新能覆盖它。
+/// `path` 是用户指定的内核，始终优先；清空才由 [`crate::core::resolve`] 按渠道选择。
+/// `flavor` 是期望渠道，`installed` 是已校验下载的落盘记录，`last_version` 是握手结果。
+/// 切换渠道不改写安装记录，也不等于已经换了正在跑的内核。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreCfg {
     #[serde(default = "d_managed")]
@@ -139,13 +131,15 @@ pub struct CoreCfg {
     /// 上次成功握手过的内核版本，仅用于界面显示与「内核被换掉了」的提示。
     #[serde(default)]
     pub last_version: String,
-    /// 下载/更新走哪个渠道：`"extra"`（增强版，默认）或 `"official"`（原版）。
+    /// 期望渠道：`"extra"`（增强版，默认）或 `"official"`（原版）。
     ///
-    /// 存空串表示「这份配置还没选过」——此时按 [`CoreCfg::normalized_flavor`]
-    /// 从 `last_version` 推断，这样老配置里已经装着官方版的用户不会被下一次更新
-    /// 悄悄换成增强版；全新配置（`last_version` 也空）则落到默认的增强版。
+    /// 空串表示未明确选择：启动时按实际可用的二进制由 [`crate::core::resolve`] 决定；
+    /// 下载仍按 [`CoreCfg::normalized_flavor`] 的老配置规则。
     #[serde(default)]
     pub flavor: String,
+    /// 只有下载包校验通过并成功替换本机文件后才写；老配置没有此字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installed: Option<CoreInstall>,
     /// 以前手填过的内核路径，按先后顺序留着。
     ///
     /// 「改用托管内核」只把它记到这里、把 `path` 清空，**文件本身不动**：用户填路径
@@ -153,6 +147,13 @@ pub struct CoreCfg {
     /// 照着这里的路径重新填进「程序路径」即可。
     #[serde(default)]
     pub kept_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CoreInstall {
+    flavor: String,
+    /// 绑定到实际 exe，而不是同版本号或下一次下载的渠道。
+    sha256: String,
 }
 
 fn d_managed() -> String {
@@ -167,6 +168,7 @@ impl Default for CoreCfg {
             update_check: true,
             last_version: String::new(),
             flavor: String::new(),
+            installed: None,
             kept_paths: Vec::new(),
         }
     }
@@ -198,25 +200,29 @@ impl CoreCfg {
         }
     }
 
-    /// 上次装好后写下的渠道。没写过（老配置）返回 `None`，让调用方决定是去推还是重装。
-    pub fn recorded_flavor(&self) -> Option<crate::core::Flavor> {
-        if self.flavor.trim().is_empty() {
-            None
-        } else {
-            Some(crate::core::Flavor::parse(&self.flavor))
-        }
+    /// 记录已校验并落盘的内核，不改动握手版本。
+    pub fn record_install(&mut self, install: &crate::core::InstalledCore) {
+        self.installed = Some(CoreInstall {
+            flavor: install.flavor().as_str().to_string(),
+            sha256: install.sha256().to_string(),
+        });
     }
 
-    /// 数据目录 `core/` 里那份是不是用户明确装过/选过的托管内核。
-    ///
-    /// 判断依据只有 `flavor`（渠道）这一个字段，因为它的写入点只有三处：`--core-install`
-    /// 装成功、维护页点渠道（`core-flavor`）、界面点「安装内核」装成功（`core_install`）。
-    /// 三处都是"用户明确要这个渠道"，所以它非空就说明数据目录那份的来历清楚。
-    ///
-    /// 不拿 `last_version` 判断：那是握手回来的实际版本，可能来自随包的内核或别人的
-    /// 实例，跟"我们装过没有"没关系；用它当凭据会让没装过的人也走托管首选。
-    pub fn has_managed_install(&self) -> bool {
-        self.recorded_flavor().is_some()
+    /// 只有在数据目录的 exe 仍与安装记录一致时，记录的渠道才可信。
+    pub fn recorded_flavor(&self, exe: &Path) -> Option<crate::core::Flavor> {
+        let installed = self.installed.as_ref()?;
+        let flavor = match installed.flavor.as_str() {
+            "extra" => crate::core::Flavor::Extra,
+            "official" => crate::core::Flavor::Official,
+            _ => return None,
+        };
+        if !crate::core::is_sha256_hex(&installed.sha256) {
+            return None;
+        }
+        let actual = crate::core::sha256_file(exe).ok()?;
+        actual
+            .eq_ignore_ascii_case(&installed.sha256)
+            .then_some(flavor)
     }
 
     /// 把手填的内核路径收进备选、改回托管模式，返回被收起来的那个路径。
@@ -1171,15 +1177,15 @@ mod tests {
         assert_eq!(back.path, "");
     }
 
-    /// `recorded_flavor` 只在真的存过时给值，空白（老配置）要让调用方去推。
+    /// 保存过的期望渠道/旧的运行版本都不是安装凭据。
     #[test]
-    fn recorded_flavor_is_none_until_explicitly_stored() {
-        let mut c = CoreCfg::default();
-        assert_eq!(c.recorded_flavor(), None);
-        c.flavor = "official".into();
-        assert_eq!(c.recorded_flavor(), Some(crate::core::Flavor::Official));
-        c.flavor = "  ".into();
-        assert_eq!(c.recorded_flavor(), None, "空白等于没存过");
+    fn legacy_flavor_does_not_claim_a_verified_install() {
+        let c: CoreCfg =
+            serde_json::from_str(r#"{"flavor":"official","last_version":"rclone v1.76.0-extra"}"#)
+                .unwrap();
+        assert_eq!(c.normalized_flavor(), crate::core::Flavor::Official);
+        assert_eq!(c.recorded_flavor(Path::new("unused")), None);
+        assert!(serde_json::to_value(&c).unwrap().get("installed").is_none());
     }
 
     /// `bind_proxy_slot` 换目标时只清 `applied`，保留脚印（回滚依据）。

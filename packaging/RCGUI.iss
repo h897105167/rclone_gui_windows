@@ -100,6 +100,7 @@ Source: "{#SourceDir}\rclone-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\core\rclone.exe"; DestDir: "{app}\core"; Flags: ignoreversion
 ; rclone 的许可证全文，MIT 要求随二进制分发。
 Source: "{#SourceDir}\core\rclone-COPYING.txt"; DestDir: "{app}\core"; Flags: ignoreversion
+Source: "{#SourceDir}\core\.fetched.json"; DestDir: "{app}\core"; Flags: ignoreversion
 Source: "{#SourceDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs
 ; 插件必须落在 {app}\assets\plugins：程序启动时只从 exe 同级的 assets\plugins 读随包插件
 ; （crates\app\src\plugins.rs::builtin_root），装到 {app}\plugins 就等于没装。
