@@ -2180,8 +2180,11 @@ component FilesView inherits Rectangle {
             height: 32px;
             IconBtn { label: "\u{E74A}"; a11y-label: @tr("返回上一级"); clicked => { if DashboardG.running && !FilesG.loading && FilesG.path != "" { root.go-up(); } } }
             // 历史与上一级分开：历史回到实际浏览过的位置。
-            PillBtn { label: @tr("后退"); compact: true; disabled: !DashboardG.running || FilesG.loading || !FilesG.can-go-back; clicked => { root.history-nav(false); } }
-            PillBtn { label: @tr("前进"); compact: true; disabled: !DashboardG.running || FilesG.loading || !FilesG.can-go-forward; clicked => { root.history-nav(true); } }
+            // min-width 兜底：compact PillBtn 的 min-width 是 0，工具条极窄时按钮被
+            // 压到 0 宽、文字互相叠印；给这两个两字按钮钉一个下限，宁可让右侧
+            // 操作/刷新被裁剪，也不让文字叠到别的按钮上。
+            PillBtn { label: @tr("后退"); compact: true; min-width: 54px; disabled: !DashboardG.running || FilesG.loading || !FilesG.can-go-back; clicked => { root.history-nav(false); } }
+            PillBtn { label: @tr("前进"); compact: true; min-width: 54px; disabled: !DashboardG.running || FilesG.loading || !FilesG.can-go-forward; clicked => { root.history-nav(true); } }
             // 路径面包屑：每一级可点，点击退回该级（像资源管理器）。
             // 宽度不够时由 Rust 侧按估算文字宽度把左侧祖先折叠成「…」，
             // 最右的当前目录始终保留；点「…」列出被折叠的祖先。
@@ -2409,32 +2412,45 @@ component FilesView inherits Rectangle {
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
-                            HorizontalLayout {
-                                // 多选时左移一点，给绝对定位的勾选框（x 4..24px）让位
-                                padding-left: FilesG.multi ? 28px : 14px;
-                                padding-right: 14px;
-                                Rectangle {
-                                    horizontal-stretch: 1;
-                                    MdlIcon {
-                                        glyph: row.is-dir ? "\u{E8B7}" : "\u{E8A5}";
-                                        x: 0;
-                                        width: 20px;
-                                        font-size: 14px;
-                                        color: row.is-dir ? ThemeG.accent : ThemeG.text-dim;
-                                    }
-                                    Text {
-                                        x: 26px;
-                                        width: parent.width - 26px;
-                                        height: parent.height;
-                                        text: row.name;
-                                        font-size: 13px;
-                                        color: row.is-dir ? ThemeG.accent : ThemeG.text;
-                                        overflow: elide;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                                Text { text: row.is-dir ? "—" : row.size; font-size: 12px; color: ThemeG.text-dim; width: 100px; vertical-alignment: center; }
-                                Text { text: row.mtime; font-size: 12px; color: ThemeG.text-dim; width: 170px; vertical-alignment: center; }
+                            // 名称/大小/时间与本机窗格同款：绝对定位 + 名称列 max(0px,…)
+                            // 压缩（elide），大小与时间列锚在右侧。原先的 HorizontalLayout
+                            // 拉伸列在窄窗口下会把名称列挤到 0，大小列直接叠到图标上。
+                            // 多选时左移一点，给绝对定位的勾选框（x 4..24px）让位。
+                            MdlIcon {
+                                x: FilesG.multi ? 28px : 14px;
+                                height: parent.height;
+                                glyph: row.is-dir ? "\u{E8B7}" : "\u{E8A5}";
+                                font-size: 14px;
+                                color: row.is-dir ? ThemeG.accent : ThemeG.text-dim;
+                            }
+                            Text {
+                                x: (FilesG.multi ? 28px : 14px) + 26px;
+                                width: max(0px, parent.width - (FilesG.multi ? 28px : 14px) - 26px - 284px);
+                                height: parent.height;
+                                text: row.name;
+                                font-size: 13px;
+                                color: row.is-dir ? ThemeG.accent : ThemeG.text;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: parent.width - 284px;
+                                width: 100px;
+                                height: parent.height;
+                                text: row.is-dir ? "—" : row.size;
+                                font-size: 12px;
+                                color: ThemeG.text-dim;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: parent.width - 184px;
+                                width: 170px;
+                                height: parent.height;
+                                text: row.mtime;
+                                font-size: 12px;
+                                color: ThemeG.text-dim;
+                                overflow: elide;
+                                vertical-alignment: center;
                             }
                             Rectangle {
                                 y: parent.height - 1px;
