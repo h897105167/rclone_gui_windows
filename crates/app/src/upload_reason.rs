@@ -12,8 +12,9 @@
 /// `remote` 是用户看到的远程名，用来指明是哪一头拒绝的；`err` 是失败本身，认不出来
 /// 的照原样返回——原文里往往带着状态码和路径，删掉反而更难查。收 `Display` 而不是
 /// `&str`，因为调用点拿到的是 `RcError`：它的 Display 形如 `operations/copyfile: 原文`，
-/// 既保留了服务端原话，也说清是哪一步失败的。
-pub fn explain(remote: &str, err: &impl std::fmt::Display) -> String {
+/// 既保留了服务端原话，也说清是哪一步失败的。`?Sized` 是给字面量留的口子：直接传
+/// `"…"` 时推断出的类型是没有大小的 `str`，不加这一条连字符串常量都传不进来。
+pub fn explain(remote: &str, err: &(impl std::fmt::Display + ?Sized)) -> String {
     let err = err.to_string();
     let lower = err.to_lowercase();
     let who = if remote.is_empty() {
