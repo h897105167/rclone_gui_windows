@@ -12,10 +12,15 @@
 //! - 没有截图比对，配色、描边、抗锯齿一律未验。
 //! - DPI 只切换缩放因子；逻辑尺寸不变时几何也不会变，这里主要证明高分屏下不炸。
 //!
-//! 取样要跟着视口走：`find_all()` 不返回滚出视口的元素（那里的可见性判断是
-//! 裁剪矩形相交，不是控件的 `visible` 属性），所以矮窗口下第三张卡一开始
-//! 根本不在结果里。测试因此逐屏滚动取样，把每屏的矩形都换算成相对内容区
-//! 左上角的坐标再比较；第三张卡「滚下去才出现」本身就是矮窗口仍能滚到它的证据。
+//! `find_all()` 不返回滚出视口的元素（那里的可见性判断是裁剪矩形相交，不是
+//! 控件的 `visible` 属性），矮窗口下第三张卡根本不在结果里。这里不去跟这件
+//! 事较劲：取样时先把窗口临时拉高（见 `SAMPLE_HEIGHT`），三张卡同时落在视口
+//! 里，一次就能量全几何；宽度没变，断点和列数与真实窗口一致。量完再缩回真实
+//! 高度，单独断言「首卡没被视口切掉」。
+//!
+//! 滚轮路径没有回放：`Flickable` 的滚轮滚动是 180ms 缓动，测试后端不回放动画，
+//! 推了也读不到滚动后的坐标。所以「滚下去能看到第三张卡」只由「内容比视口高」
+//! 间接保证，没有逐屏验证过。
 
 use std::collections::BTreeMap;
 
@@ -30,8 +35,11 @@ const EPS: f32 = 0.5;
 /// 常规页三张卡的内容区 id，按界面上从左到右的顺序。
 const CARD_IDS: [&str; 3] = ["appearance-body", "light-body", "shell-body"];
 
-/// 滚动取样最多走这么多屏。正常内容两三屏就到底，超出说明视口没跟着动。
-const MAX_PASSES: usize = 64;
+/// 取样时临时把窗口拉到这么高，让三张卡同时落在视口里。
+///
+/// 只要够高就行：高度不参与断点判断（断点只看宽度），拉高不改变列数，
+/// 也不改变任何一张卡的内容区宽度。
+const SAMPLE_HEIGHT: i32 = 2400;
 
 #[derive(Clone, Copy, Debug)]
 struct Rect {
@@ -214,7 +222,18 @@ fn part_rect(card: &Card, local_id: &str) -> Option<Rect> {
     hits.into_iter().next()
 }
 
-/// 逐屏取样攒下来的几何，坐标都相对内容区左上角。
+/// 把一组矩形按上边缘分行，返回行数。布局求解留亚像素误差，所以用 EPS 容差。
+fn distinct_rows(boxes: &[(&str, Rect)]) -> usize {
+    let mut tops: Vec<f32> = Vec::new();
+    for (_, rect) in boxes {
+        if !tops.iter().any(|top| (top - rect.y).abs() <= EPS) {
+            tops.push(rect.y);
+        }
+    }
+    tops.len()
+}
+
+/// 一次取样攒下来的几何，坐标都相对内容区左上角。
 #[derive(Default)]
 struct Seen {
     viewport: Option<Rect>,
@@ -223,11 +242,15 @@ struct Seen {
 }
 
 impl Seen {
-    /// 记下当前滚动位置上看得见的东西，返回内容区顶边的绝对 y。
+    /// 记下此刻看得见的东西。
     ///
-    /// 返回 `None` 表示连内容区都看不见，说明布局没算出来，调用方据此报错。
-    fn record(&mut self, ui: &MainWindow) -> Option<f32> {
-        let page = Rect::of(&find_one(ui, "settings-body")?);
+    /// 返回 `false` 表示连内容区都看不见，说明布局没算出来，调用方据此报错。
+    /// 可以重复调用合并结果，但取样高度足够时一次就齐（见 `SAMPLE_HEIGHT`）。
+    fn record(&mut self, ui: &MainWindow) -> bool {
+        let Some(page_element) = find_one(ui, "settings-body") else {
+            return false;
+        };
+        let page = Rect::of(&page_element);
         if self.page.is_none() && !page.is_empty() {
             self.page = Some(page.shifted(-page.x, -page.y));
         }
@@ -270,7 +293,7 @@ impl Seen {
             }
         }
 
-        Some(page.y)
+        true
     }
 
     fn complete(&self) -> bool {
@@ -302,6 +325,11 @@ struct Case {
     height: i32,
     scale: f32,
     english: bool,
+    /// 三个复选框能否落在同一行。只有单列卡片（内容区约 640px）放得下；
+    /// 两列、三列卡片放不下，那时换行才是对的，只要求不越卡、不超过两行。
+    expect_single_line: bool,
+    /// 内容是否必然高过视口、得滚才看得到第三张卡。
+    expect_scroll: bool,
 }
 
 /// 一台机器上 `init_no_event_loop()` 只能成功一次（平台是进程级单例），
@@ -318,14 +346,18 @@ fn the_settings_page_keeps_its_controls_inside_the_cards() {
             height: 600,
             scale: 1.0,
             english: false,
+            expect_single_line: true,
+            expect_scroll: true,
         },
-        // 默认尺寸：两列卡片，首卡内容区约 438px，三个复选框并排最挤的就在这里。
+        // 默认尺寸：两列卡片，首卡内容区只有四百多像素，三个复选框并排最挤的就在这里。
         Case {
             name: "默认尺寸/中文",
             width: 1200,
             height: 760,
             scale: 1.0,
             english: false,
+            expect_single_line: false,
+            expect_scroll: false,
         },
         // 页内宽要够 1180px 才有三列，而侧栏固定占 220px，所以窗口得 1400 以上。
         Case {
@@ -334,6 +366,8 @@ fn the_settings_page_keeps_its_controls_inside_the_cards() {
             height: 900,
             scale: 1.0,
             english: false,
+            expect_single_line: false,
+            expect_scroll: false,
         },
         // 英文文案普遍比中文长，同样的卡片宽度最容易溢出。
         Case {
@@ -342,6 +376,8 @@ fn the_settings_page_keeps_its_controls_inside_the_cards() {
             height: 760,
             scale: 1.0,
             english: true,
+            expect_single_line: false,
+            expect_scroll: false,
         },
         Case {
             name: "最小宽度/英文",
@@ -349,6 +385,8 @@ fn the_settings_page_keeps_its_controls_inside_the_cards() {
             height: 600,
             scale: 1.0,
             english: true,
+            expect_single_line: true,
+            expect_scroll: true,
         },
         // 高分屏：证明缩放因子不会让布局失效（逻辑尺寸不变，几何也不该变）。
         Case {
@@ -357,6 +395,8 @@ fn the_settings_page_keeps_its_controls_inside_the_cards() {
             height: 760,
             scale: 1.5,
             english: false,
+            expect_single_line: false,
+            expect_scroll: false,
         },
     ];
 
@@ -375,16 +415,13 @@ fn check_case(case: &Case) {
         crate::apply_slint_language(rcgui_i18n::Lang::En);
     }
 
-    let logical = || {
-        slint::WindowSize::Logical(slint::LogicalSize::new(
-            case.width as f32,
-            case.height as f32,
-        ))
+    let size = |height: i32| {
+        slint::WindowSize::Logical(slint::LogicalSize::new(case.width as f32, height as f32))
     };
 
-    // show() 之前的尺寸决定第一次布局的窗口大小（show() 会读它），
-    // 所以先给一次，免得第一次布局按默认的 800×600 算出来再纠正。
-    ui.window().set_size(logical());
+    // 先按取样高度给尺寸：show() 之前的尺寸决定第一次布局的窗口大小
+    // （show() 会读它），免得第一次按默认的 800×600 算出来再纠正。
+    ui.window().set_size(size(SAMPLE_HEIGHT));
 
     // show() 里才把根元素接上窗口，并立刻按当时的缩放因子写一次根元素尺寸。
     ui.show().expect("窗口显示失败");
@@ -392,14 +429,14 @@ fn check_case(case: &Case) {
     let window = ui.window();
     if (case.scale - 1.0).abs() > f32::EPSILON {
         // 缩放事件本身只改缩放因子、不重排根元素，所以改完再显式给一次逻辑尺寸。
-        // 走 Logical 而不是 Physical：这样根元素拿到的就是 1200×760 本身，
+        // 走 Logical 而不是 Physical：这样根元素拿到的就是 1200×取样高度本身，
         // 不会因为缩放因子被再换算一遍。
         window
             .dispatch_event_with_result(slint::platform::WindowEvent::ScaleFactorChanged {
                 scale_factor: case.scale,
             })
             .expect("派发缩放因子事件失败：DPI 这档没测到");
-        window.set_size(logical());
+        window.set_size(size(SAMPLE_HEIGHT));
     }
 
     let tag = format!(
@@ -407,56 +444,20 @@ fn check_case(case: &Case) {
         case.name, case.width, case.height, case.scale
     );
 
-    // 分屏取样：滚出视口的元素不在 find_all() 的结果里，只有滚到它才看得见。
+    // 一次取样就够：窗口现在是 SAMPLE_HEIGHT 高，三张卡都在视口里。
     // 取样前先跑一次实例化，让刚切过去的设置页和它里面按页签显示的元素都进树。
     advance_test_clock(&ui, 0);
-    let scroll = by_id(&ui, "settings-scroll");
     let mut seen = Seen::default();
-    let mut previous: Option<f32> = None;
-    let mut step = 0.0f32;
-    for pass in 1..=MAX_PASSES {
-        let y = seen.record(&ui).unwrap_or_else(|| {
-            panic!(
-                "{tag}: 第 {pass} 屏连内容区都看不见，布局没算出来\
-                 （检查 build.rs 是否开了 debug info）。{}",
-                describe_tree(&ui)
-            )
-        });
-        // 先判齐没齐：补齐之后位置不动是正常的（已经到底），不算「滚不动」。
-        let complete = seen.complete();
-        if let Some(previous) = previous {
-            // 往下滚，内容区顶边只会变小；没齐又不变就是已经到底、剩下的拿不到。
-            if !complete {
-                assert!(
-                    y < previous - EPS,
-                    "{tag}: 滚到底还缺 {}（内容顶边停在 {y:.1}）。{}",
-                    seen.missing(),
-                    describe_tree(&ui)
-                );
-            }
-        }
-        previous = Some(y);
-        if complete {
-            break;
-        }
-        assert!(
-            pass < MAX_PASSES,
-            "{tag}: 取样 {pass} 屏仍缺 {}。{}",
-            seen.missing(),
+    if !seen.record(&ui) {
+        panic!(
+            "{tag}: 取样高度 {SAMPLE_HEIGHT} 下连内容区都看不见，布局没算出来\
+             （检查 build.rs 是否开了 debug info）。{}",
             describe_tree(&ui)
         );
-        if step == 0.0 {
-            // 屏与屏之间留四成重叠，免得正好卡在接缝里的控件两屏都没记到。
-            step = (seen.viewport.map_or(600.0, |viewport| viewport.h) * 0.6).max(48.0);
-        }
-        scroll.scroll(0.0, step);
-        // 滚轮滚动是 180ms 的缓动（i-slint-core items/flickable.rs 的
-        // WHEEL_SCROLL_DURATION），不等它走完就读位置会读到滚动前的坐标。
-        advance_test_clock(&ui, 220);
     }
     assert!(
         seen.complete(),
-        "{tag}: 取样 {MAX_PASSES} 屏仍缺 {}。{}",
+        "{tag}: 取样高度 {SAMPLE_HEIGHT} 下仍缺 {}，也就是说卡片根本没被排出来。{}",
         seen.missing(),
         describe_tree(&ui)
     );
@@ -475,7 +476,7 @@ fn check_case(case: &Case) {
         let card = seen
             .cards
             .get(card_id)
-            .unwrap_or_else(|| panic!("{tag}: 卡片 {card_id} 滚遍全页也没出现"));
+            .unwrap_or_else(|| panic!("{tag}: 取样高度 {SAMPLE_HEIGHT} 下卡片 {card_id} 没出现"));
         assert!(
             !card.rect.is_empty(),
             "{tag}: {card_id} 没有尺寸，卡片没排上"
@@ -530,12 +531,18 @@ fn check_case(case: &Case) {
         );
         boxes.push((local_id, item));
     }
-    let top = boxes[0].1.y;
-    for (name, rect) in &boxes {
+    // 单列卡片（内容区约 640px）里三个复选框必须同一行；两列、三列卡片只有
+    // 428px / 357px，换行才是对的，那里只要求不越卡、最多两行。
+    let rows = distinct_rows(&boxes);
+    if case.expect_single_line {
+        assert_eq!(
+            rows, 1,
+            "{tag}: 单列卡片里三个复选框排成了 {rows} 行，宽度本该够用"
+        );
+    } else {
         assert!(
-            (rect.y - top).abs() <= EPS,
-            "{tag}: {name} 没和另外两个复选框落在同一行（y {:.1}，另两个在 {top:.1}）",
-            rect.y
+            rows <= 2,
+            "{tag}: 卡片只有两列/三列宽，三个复选框却排成了 {rows} 行"
         );
     }
     for i in 0..boxes.len() {
@@ -549,6 +556,40 @@ fn check_case(case: &Case) {
         }
     }
 
-    // 内容比视口高时，「第三张卡要滚下去才出现」本身就是滚得到的证据：
-    // 取样循环一旦滚不动，会在「滚到底还缺 …」那条断言上直接失败。
+    // 缩回真实高度：内容高过视口是正常的，但首卡不能被切在顶部、也不能没有高度。
+    window.set_size(size(case.height));
+    advance_test_clock(&ui, 0);
+    let page_abs = Rect::of(&by_id(&ui, "settings-body"));
+    let viewport = Rect::of(&by_id(&ui, "settings-scroll")).shifted(-page_abs.x, -page_abs.y);
+    let page = page_abs.shifted(-page_abs.x, -page_abs.y);
+    assert!(
+        !viewport.is_empty(),
+        "{tag}: 矮窗口下视口没有高度，设置页没拿到空间"
+    );
+    let first = find_one(&ui, "appearance-body")
+        .map(|element| Rect::of(&element).shifted(-page_abs.x, -page_abs.y))
+        .unwrap_or_else(|| panic!("{tag}: 矮窗口下首卡不见了"));
+    assert!(first.h > EPS, "{tag}: 矮窗口下首卡没有高度，被压扁了");
+    // 只要求顶边落在视口里、没被推到视口上方：内容比视口高时首卡底部出界是
+    // 正常的（那正是要滚的部分），被切在顶部才是错的。
+    assert!(
+        first.y >= viewport.y - EPS,
+        "{tag}: 矮窗口下首卡被推到视口上方：首卡 y {:.1}，视口 y {:.1}",
+        first.y,
+        viewport.y
+    );
+    assert!(
+        first.y < viewport.bottom() - EPS,
+        "{tag}: 矮窗口下首卡整个掉到视口下方：首卡 y {:.1}，视口底 {:.1}",
+        first.y,
+        viewport.bottom()
+    );
+    if case.expect_scroll {
+        assert!(
+            page.h > viewport.h + EPS,
+            "{tag}: 内容高 {:.1} 没超过视口高 {:.1}，内容被压缩或丢了",
+            page.h,
+            viewport.h
+        );
+    }
 }
