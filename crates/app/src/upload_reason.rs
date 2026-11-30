@@ -33,7 +33,10 @@ pub fn explain(remote: &str, err: &(impl std::fmt::Display + ?Sized)) -> String 
             &[&who, &code, &raw],
         );
     }
-    if lower.contains("507") || lower.contains("insufficient storage") || lower.contains("no space left") {
+    if lower.contains("507")
+        || lower.contains("insufficient storage")
+        || lower.contains("no space left")
+    {
         return rcgui_i18n::f(
             "{} 拒绝了这次上传（507，空间不足）。服务端原话：{}",
             &[&who, &raw],
@@ -50,7 +53,9 @@ pub fn explain(remote: &str, err: &(impl std::fmt::Display + ?Sized)) -> String 
 
 /// 服务端在原文里给的状态码，没有就用「被拒」占位。
 fn status_code(lower: &str) -> String {
-    for code in ["401", "403", "405", "409", "412", "413", "423", "500", "501", "502", "503", "507"] {
+    for code in [
+        "401", "403", "405", "409", "412", "413", "423", "500", "501", "502", "503", "507",
+    ] {
         if lower.contains(code) {
             return code.to_string();
         }
@@ -63,9 +68,15 @@ fn status_code(lower: &str) -> String {
 /// 只认服务端自己的措辞；不把 `permission denied` 之类通用拒绝算进来，那可能是
 /// 令牌权限、目录 ACL，或别的与只读无关的原因。
 fn says_read_only(lower: &str) -> bool {
-    ["read-only", "read only", "readonly", "not writable", "write-protected"]
-        .iter()
-        .any(|word| lower.contains(word))
+    [
+        "read-only",
+        "read only",
+        "readonly",
+        "not writable",
+        "write-protected",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
 }
 
 /// 服务端明确说这个写入方法不被接受吗。
