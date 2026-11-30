@@ -58,3 +58,18 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # 文件数和总字节——那种比法会漏掉"改写一个同样大小的旧文件"和"改名"。
 notify = "8"
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_Globalization", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Console"] }
+
+[dev-dependencies]
+# 设置页的布局回归测试：在无窗口系统的后端上实例化 MainWindow，量出每个控件的
+# 真实矩形，用来发现「窗口变窄时控件被挤出卡片」这类只能靠渲染才看得见的问题。
+# 版本写死到 patch：它和 `slint` 必须共用同一份 `i-slint-core`，否则元素句柄
+# 里的类型来自另一个 crate 实例，测试代码根本编译不过。升级 slint 时同步改这里。
+# 默认特性下这个后端用自带的渲染器实现（只算文字尺寸），`show()` 照样把窗口
+# 尺寸写给根元素，控件矩形就能读出来。
+i-slint-backend-testing = "=1.18.1"
+# 测试要自己推进动画时钟：ScrollView 收到滚轮后是 180ms 的缓动，设置页得滚到
+# 第二屏才看得见下面的卡片。后端的 `mock_elapsed_time` 只在对包外的 `internal`
+# 特性下导出，而那个特性会把仓库内的测试字体一并 `include_bytes!` 进编译，在
+# 发布包上装不上；这里改用同一套公开函数自己推。不开默认特性，免得给共享的
+# `i-slint-core` 多带特性。
+i-slint-core = { version = "=1.18.1", default-features = false }

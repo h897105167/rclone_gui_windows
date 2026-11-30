@@ -5493,8 +5493,13 @@ component SettingsView inherits Rectangle {
             Rectangle {}
         }
         Rectangle { height: 1px; background: ThemeG.border; }
-        ScrollView {
-        VerticalLayout {
+        settings-scroll := ScrollView {
+        settings-body := VerticalLayout {
+            // 绑到视口宽度：ScrollView 的内容区默认按子项「首选宽度」算，而这里
+            // 首选宽度是三张卡片各自的最小宽度之和，窗口一窄内容就比视口宽 ——
+            // 结果是整页只往右滚、控件被切在右边，这正是「设置页拉小窗口就乱」的
+            // 根因（同一处坑在 7242 行也踩过）。
+            width: parent.width;
             padding: 24px;
             spacing: 12px;
             // 卡片按自身高度从顶部往下排，多余空间留在最后一张卡下方。
@@ -5505,10 +5510,23 @@ component SettingsView inherits Rectangle {
             // HorizontalLayout 按内容 preferred 宽度分配，窄卡吃不满增量（实测）。
             GridLayout {
                 spacing: 12px;
+                // 位置跟着窗口宽度走：三列等分时每张卡只能拿到约三分之一宽度，
+                // 而卡片里最宽的一行（标签 + 下拉框、或三个复选框并排）本身就有
+                // 最小宽度，窗口不够宽时这一行放不下 —— 文字被裁、控件被挤出可视区。
+                // 窄窗口降到两列、一列，卡片改为上下排，代价是页面变长（可以纵向
+                // 滚动），换来的是内容不再横向溢出。
+                //
+                // Slint 的 GridLayout 没有「列数」这种属性（那是 Qt 的写法，写上会
+                // 直接编译失败：Unknown property columns in GridLayout）。这里的列数
+                // 是子项的 row/col 摆出来的 —— 每张卡自己算出该落到第几行第几列，
+                // 表达式随窗口宽度重新求值，网格跟着重排。
                         if root.tab == 0 : Card {
                         title: @tr("外观与启动");
                         horizontal-stretch: 1;
-                        VerticalLayout {
+                        // 第一张卡始终在左上角；列数由后两张卡让开多少列决定。
+                        row: 0;
+                        col: 0;
+                        appearance-body := VerticalLayout {
                             spacing: 10px;
                             HorizontalLayout {
                                 spacing: 8px;
@@ -5552,21 +5570,25 @@ component SettingsView inherits Rectangle {
                                 }
                                 Text { text: SettingsG.accents[SettingsG.accent-idx]; font-size: 12px; color: ThemeG.text-dim; vertical-alignment: center; }
                             }
-                            HorizontalLayout {
+                            // 三个复选框放得下就并排，放不下就换行：卡片只有两列、
+                            // 三列宽时内容区不到 430px，并排会把标签压成省略号。
+                            startup-row := FlexboxLayout {
                                 spacing: 20px;
-                                height: 28px;
-                                CheckBox { checked <=> SettingsG.autostart; text: @tr("开机自启"); toggled => { root.save(); } }
-                                CheckBox { checked <=> SettingsG.silent; text: @tr("静默启动（仅托盘）"); toggled => { root.save(); } }
-                                CheckBox {
+                                flex-wrap: wrap;
+                                min-height: 28px;
+                                check-autostart := CheckBox { checked <=> SettingsG.autostart; text: @tr("开机自启"); toggled => { root.save(); } }
+                                check-silent := CheckBox { checked <=> SettingsG.silent; text: @tr("静默启动（仅托盘）"); toggled => { root.save(); } }
+                                check-close-tray := CheckBox {
                                     checked <=> SettingsG.close-to-tray;
                                     text: @tr("关闭窗口时隐藏到托盘区");
                                     toggled => { root.save(); }
                                 }
                             }
                             // 以管理员身份运行：切换即提示「软件将重启」，确认后按目标权限重启
-                            HorizontalLayout {
+                            FlexboxLayout {
                                 spacing: 12px;
-                                height: 28px;
+                                flex-wrap: wrap;
+                                min-height: 28px;
                                 CheckBox {
                                     checked <=> SettingsG.run-as-admin;
                                     text: @tr("以管理员身份运行");
@@ -5587,7 +5609,11 @@ component SettingsView inherits Rectangle {
                 if root.tab == 0 : Card {
                         title: @tr("轻量模式");
                         horizontal-stretch: 1;
-                        VerticalLayout {
+                        // 宽窗口时在右上角（三列）；窄一档时向右挤（两列）；再窄就换到
+                        // 第二行（一列）。
+                        row: root.width >= 820px ? 0 : 1;
+                        col: root.width >= 820px ? 1 : 0;
+                        light-body := VerticalLayout {
                             spacing: 10px;
                             CheckBox {
                                 checked <=> MaintenanceG.lightweight-enabled;
@@ -5626,7 +5652,10 @@ component SettingsView inherits Rectangle {
                     }
                 if root.tab == 0 : Card {
                     title: @tr("资源管理器集成（右键上传）");
-                    VerticalLayout {
+                    // 三列时在右上，两列时落到第二行，一列时落到第三行。
+                    row: root.width >= 1180px ? 0 : (root.width >= 820px ? 1 : 2);
+                    col: root.width >= 1180px ? 2 : 0;
+                    shell-body := VerticalLayout {
                         spacing: 10px;
                         HorizontalLayout {
                             spacing: 8px;

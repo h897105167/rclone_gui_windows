@@ -18,9 +18,15 @@ fn main() {
     // 就回落成中文。统一不带上下文，一个串只对应一条翻译。
     let ui = PathBuf::from("ui/main.slint");
     if ui.exists() {
-        let config = slint_build::CompilerConfiguration::new()
+        let mut config = slint_build::CompilerConfiguration::new()
             .with_bundled_translations("ui/i18n")
             .with_default_translation_context(slint_build::DefaultTranslationContext::None);
+        // 调试构建保留元素 id 和类型名：`cargo test` 里的布局测试靠
+        // `find_by_element_id("SettingsView::…")` 找控件，没有这份调试信息只会
+        // 拿到空列表、断言全崩。发布构建关掉，免得把内部结构名带进产物。
+        if std::env::var("PROFILE").as_deref() == Ok("debug") {
+            config = config.with_debug_info(true);
+        }
         println!("cargo:rerun-if-changed=ui/i18n");
         slint_build::compile_with_config(&ui, config).expect("Slint UI 编译失败");
     }

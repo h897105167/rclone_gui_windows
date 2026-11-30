@@ -339,6 +339,9 @@ pub struct Uploaded {
     pub name: String,
     pub single: bool,
     pub dedup: usize,
+    /// 站点说「这个文件已经有了」时，它自己说的位置；只在和这次选的目录不一样时
+    /// 记录，用来告诉用户文件其实不在他看的这一层。
+    pub elsewhere: Vec<String>,
 }
 
 impl Uploaded {
@@ -348,9 +351,18 @@ impl Uploaded {
             let mut s = rcgui_i18n::f("已上传 {} 个文件到 {}", &[&self.ok.to_string(), &where_]);
             if self.dedup > 0 {
                 s.push_str(&rcgui_i18n::f(
-                    "；其中 {} 个远端已有同一份内容，直接复用了直链",
+                    "；其中 {} 个站点回的是已有的文件，没有重新上传",
                     &[&self.dedup.to_string()],
                 ));
+                if !self.elsewhere.is_empty() {
+                    let mut dirs: Vec<&str> = self.elsewhere.iter().map(String::as_str).collect();
+                    dirs.sort_unstable();
+                    dirs.dedup();
+                    s.push_str(&rcgui_i18n::f(
+                        "（站点说这些文件在 {}）",
+                        &[&dirs.join("、")],
+                    ));
+                }
             }
             (1, s)
         } else {
@@ -384,6 +396,22 @@ impl Uploaded {
 
 /// 把一批本地路径发到插件管的远程。
 ///
+/// 插件收到的那份参数。
+///
+/// `path` 为空有两种来源：用户就站在远程根上，以及调用方根本没有目录可说（图床
+/// 选完文件直接传）。插件分不出这两者，所以宿主明说：带了 `path_given`，空路径
+/// 按真根办；没带（老宿主）插件才回落到自己配的上传目录。少了这个字段，用户在
+/// 文件页根目录上传的文件会悄悄落进上传目录，界面报成功、当前这一层却找不到。
+fn plugin_upload_args(remote: &str, dir: &str, file_name: &str, key: &str) -> Value {
+    json!({
+        "remote": remote,
+        "path": dir,
+        "file_name": file_name,
+        "file_key": key,
+        "path_given": true,
+    })
+}
+
 /// 每个文件单独授权给认领的插件（`http.upload` 的授权表按 `(插件, 栏位)`
 /// 记，一次挑选只放行一次发送），然后由插件自己拼 URL 与表单字段。
 /// 宿主只递过去「哪个文件、发到哪个目录、叫什么名字」。
@@ -428,12 +456,8 @@ pub async fn upload_paths(
             up.failed.push(format!("{}: {e}", fname));
             continue;
         }
-        let extra = json!({
-            "remote": remote,
-            "path": join_dir(dir, &rel),
-            "file_name": fname,
-            "file_key": key,
-        });
+        let target = join_dir(dir, &rel);
+        let extra = plugin_upload_args(remote, &target, &fname, &key);
         match forward(ctx, &owner, remote, UPLOAD, extra).await {
             Ok(v) => {
                 let name = v
@@ -443,6 +467,14 @@ pub async fn upload_paths(
                     .to_string();
                 if v.get("deduped").and_then(Value::as_bool).unwrap_or(false) {
                     up.dedup += 1;
+                    // 站点的去重可能跨目录：它按内容（或别的规则）认出「已经有了」，
+                    // 那条记录未必在这层。插件说了落点就照着说，别让用户以为文件
+                    // 就在他刚看的目录里。
+                    if let Some(at) = v.get("folder").and_then(Value::as_str) {
+                        if at.trim_matches('/') != target.trim_matches('/') {
+                            up.elsewhere.push(at.trim_matches('/').to_string());
+                        }
+                    }
                 }
                 // 名字记下来是为了「直链已复制」那句提示能说出是哪个文件；
                 // 直链只有站点给了才有，去重命中时通常没有。
@@ -588,12 +620,7 @@ pub async fn upload_file_owned(
         plugin: plugin.clone(),
         key: key.clone(),
     };
-    let extra = json!({
-        "remote": remote,
-        "path": dir,
-        "file_name": name,
-        "file_key": key,
-    });
+    let extra = plugin_upload_args(remote, &dir, &name, &key);
     forward(ctx, &owner, remote, UPLOAD, extra).await.map(Some)
 }
 
@@ -995,6 +1022,39 @@ mod tests {
         assert!(msg.contains("3") && msg.contains("相册"), "{msg}");
     }
 
+    /// 站点说「已经有一份」时，界面只能说它知道的：站点回了已有文件，没有重传。
+    ///
+    /// 旧文案写「同一份内容……复用了直链」——宿主既没比对内容，也拿不到能用的
+    /// 直链，等于替站点编了个原因。
+    #[test]
+    fn a_dedupe_does_not_claim_identical_content() {
+        let up = Uploaded {
+            total: 2,
+            ok: 2,
+            dedup: 2,
+            ..Default::default()
+        };
+        let (_level, msg) = up.report("相册");
+        assert!(msg.contains("已有的文件"), "{msg}");
+        assert!(!msg.contains("同一份内容"), "{msg}");
+        assert!(!msg.contains("直链"), "{msg}");
+    }
+
+    /// 跨目录去重：站点认出的那条不在用户看着的目录里，得说清它在哪里。
+    #[test]
+    fn a_dedupe_elsewhere_says_where_the_file_is() {
+        let up = Uploaded {
+            total: 2,
+            ok: 2,
+            dedup: 2,
+            elsewhere: vec!["album".into(), "album/2026".into()],
+            ..Default::default()
+        };
+        let (_level, msg) = up.report("archive");
+        assert!(msg.contains("已有的文件"), "{msg}");
+        assert!(msg.contains("album/2026"), "{msg}");
+    }
+
     #[test]
     fn a_failed_upload_says_how_many_are_missing() {
         let up = Uploaded {
@@ -1007,6 +1067,27 @@ mod tests {
         let (level, msg) = up.report("相册");
         assert_eq!(level, 2);
         assert!(msg.contains("2/6") && msg.contains("另有 1 条"), "{msg}");
+    }
+
+    #[test]
+    fn a_root_upload_tells_the_plugin_the_path_was_given() {
+        // 空路径必须是「真根」而不是「没说」：少了这个字段，插件会把它换成自己
+        // 配的上传目录，用户在根上刚传的文件当场看不见。
+        let args = plugin_upload_args("vault", "", "a.png", "remote-0");
+        assert_eq!(args["path"], "");
+        assert_eq!(args["path_given"], true);
+        assert_eq!(args["file_name"], "a.png");
+        assert_eq!(args["file_key"], "remote-0");
+        assert_eq!(args["remote"], "vault");
+    }
+
+    #[test]
+    fn a_subfolder_upload_carries_the_subfolder_and_not_a_flag_that_hides_it() {
+        // 子目录上传也带 `path_given`：标志只回答「路径是不是我给的」，实际
+        // 目录仍原样送，插件不能因为看到标志就把路径丢回根。
+        let args = plugin_upload_args("vault", "album/2026", "b.png", "remote-1");
+        assert_eq!(args["path"], "album/2026");
+        assert_eq!(args["path_given"], true);
     }
 
     #[test]

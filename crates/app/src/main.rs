@@ -37,7 +37,10 @@ mod state;
 mod store;
 mod sync_tasks;
 mod sync_watch;
+#[cfg(test)]
+mod ui_layout;
 mod update;
+mod upload_reason;
 
 /// 测试期独占界面语言。
 ///
@@ -3618,7 +3621,7 @@ async fn rescue_dir_empty_files(
                     &format!("teldrive 空文件跳过校验补传成功：{}", abs.display()),
                 );
             }
-            Err(e) => failed.push(format!("{rel}: {e}")),
+            Err(e) => failed.push(format!("{rel}: {}", upload_reason::explain(remote, &e))),
         }
     }
     (ok, failed)
@@ -3705,7 +3708,7 @@ async fn native_upload_paths(
                 ok += 1;
                 checksum_skips += skips;
             }
-            Err(e) => failed.push(format!("{base}: {e}")),
+            Err(e) => failed.push(format!("{base}: {}", upload_reason::explain(remote, &e))),
         }
     }
     let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_busy(false));
@@ -14508,6 +14511,61 @@ mod tests {
         assert!(
             cancels[0] < core_stop,
             "先撤上传授权再停内核：反过来的话，内核那一步卡住就没人撤了"
+        );
+    }
+
+    /// 设置页拉小窗口时右侧被切掉：`ScrollView` 的内容区和三张卡片的网格都按
+    /// 「首选宽度」算，窗口一窄内容就比视口宽 —— 整页往右滚、右边控件看不见。
+    ///
+    /// 这里守的是两处绑定本身，不是像素：这条用例只读源码，不渲染窗口，所以它
+    /// 能证明「宽度绑到了视口、列数跟着窗口走」，不能证明任何一档宽度下的实际
+    /// 观感。改回固定宽度或固定三列，这条就会红，并把用户会看到的现象写出来。
+    #[test]
+    fn the_settings_page_follows_the_window_width() {
+        let ui = include_str!("../ui/main.slint").replace("\r\n", "\n");
+        let start = ui
+            .find("component SettingsView inherits Rectangle")
+            .expect("找不到 SettingsView：它被改名或挪走了，先修这条用例");
+        let tail = &ui[start..];
+        // 只取「常规」这一页：从组件开头到内核卡片为止。再往后就是别的页了，
+        // 在整份文件里找会把别处的写法当成这一页的（假绿）。
+        let kernel_card = tail
+            .find("if root.tab == 1 : Card {")
+            .expect("找不到内核卡片：页签结构变了，先修这条用例");
+        let tab0 = &tail[..kernel_card];
+        assert!(
+            tab0.len() > 1000,
+            "截出来的范围太小（{} 字节），说明切分标记变了，先修这条用例",
+            tab0.len()
+        );
+        // 绑定必须落在 ScrollView 与 GridLayout 之间：这一页里卡片内部也有
+        // `width: parent.width;`，只在整个片段里找的话，外层绑定被删了这条
+        // 用例照样是绿的。
+        let scroll = tab0
+            .find("ScrollView {")
+            .expect("设置页没有滚动区：布局结构变了，先修这条用例");
+        let grid = tab0
+            .find("GridLayout {")
+            .expect("设置页没有卡片网格：布局结构变了，先修这条用例");
+        assert!(scroll < grid, "网格应当在滚动区里面，先修这条用例");
+        assert!(
+            tab0[scroll..grid].contains("width: parent.width;"),
+            "设置页的滚动内容没有绑到视口宽度：窗口一窄就横向溢出，右边被切掉"
+        );
+        // Slint 的 GridLayout 没有 `columns`（那是 Qt 的写法）：写成那样不是布局出错，
+        // 而是整个 crate 编译失败（Unknown property in GridLayout）。列数是子项的
+        // row/col 摆出来的，所以这里查的是「后两张卡会随宽度换行换列」。
+        assert!(
+            !tab0.contains("columns:"),
+            "常规页的网格用了不存在的 columns 属性：Slint 会直接编译失败"
+        );
+        assert!(
+            tab0.matches("row: root.width").count() >= 2,
+            "后两张卡没有按窗口宽度换行：窄窗口下每列放不下卡片里最宽的一行，控件会被裁"
+        );
+        assert!(
+            tab0.contains("col: root.width >= 1180px ? 2 : 0;"),
+            "第三张卡没有退回左列：窄窗口下它会被挤在右边看不见的地方"
         );
     }
 }

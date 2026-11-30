@@ -1509,3 +1509,25 @@ msgstr "Registered, but points to another location: {} (re-register after moving
 
 msgid "注册表项存在但不完整，建议移除后重新注册"
 msgstr "The registry entry exists but is incomplete; remove it and register again"
+
+msgid "{} 拒绝写入这个位置（{}）：服务端把这个位置标成只读。请检查该目录的写入权限，或改用可写的目录。服务端原话：{}"
+msgstr "{} refused to write to this location ({}): the server marks it as read-only. Check that the folder is writable, or pick a writable one. Server said: {}"
+
+msgid "{} 拒绝了这次上传（507，空间不足）。服务端原话：{}"
+msgstr "{} refused this upload (507, out of space). Server said: {}"
+
+msgid "{} 拒绝了这次上传（{}）：目标 WebDAV 或它背后的存储没有接受这个写入方法。常见原因是存储驱动不支持写入、目录权限不足，或服务端只接受它自己的上传方式；具体原因要看服务端日志或该存储的说明。服务端原话：{}"
+msgstr "{} refused this upload ({}): the target WebDAV endpoint or the storage behind it did not accept this write method. Common causes are a storage driver that cannot write, a folder without write permission, or a server that only accepts its own upload method; check the server log or the storage's documentation for the actual reason. Server said: {}"
+
+msgid "被拒"
+msgstr "refused"
+
+
+msgid "服务器"
+msgstr "the server"
+
+msgid "；其中 {} 个站点回的是已有的文件，没有重新上传"
+msgstr "; {} of them were files the site already had, so they were not uploaded again"
+
+msgid "（站点说这些文件在 {}）"
+msgstr " (the site says these files are in {})"
