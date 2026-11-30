@@ -167,6 +167,24 @@ fn name_of(element: &ElementHandle) -> String {
         .unwrap_or_else(|| "<无 id>".to_string())
 }
 
+/// 把测试时钟往前推，让缓动走完。
+///
+/// 设置页得滚到第二屏才看得见下面的卡片，而滚轮滚动是 180ms 的缓动
+/// （i-slint-core 的 `WHEEL_SCROLL_DURATION`），不推进时钟就取样，读到的是
+/// 滚动前的坐标。后端自带的 `mock_elapsed_time` 只在对包外的 `internal`
+/// 特性下导出，那个特性又会把仓库内的测试字体 `include_bytes!` 进编译，
+/// 装在发布包上会直接编译失败；所以这里用同样三步自己推。
+fn advance_test_clock(ms: u64) {
+    let tick = i_slint_core::animations::CURRENT_ANIMATION_DRIVER.with(|driver| {
+        let mut tick = driver.current_tick();
+        tick += std::time::Duration::from_millis(ms);
+        driver.update_animations(tick);
+        tick
+    });
+    i_slint_core::timers::TimerList::maybe_activate_timers(tick);
+    i_slint_core::properties::ChangeTracker::run_change_handlers();
+}
+
 /// 一张卡片在某次取样里的样子：内容区矩形，加上当时看得见的后代元素。
 struct Card {
     rect: Rect,
@@ -427,7 +445,7 @@ fn check_case(case: &Case) {
         scroll.scroll(0.0, step);
         // 滚轮滚动是 180ms 的缓动（i-slint-core items/flickable.rs 的
         // WHEEL_SCROLL_DURATION），不等它走完就读位置会读到滚动前的坐标。
-        i_slint_backend_testing::mock_elapsed_time(220);
+        advance_test_clock(220);
     }
     assert!(
         seen.complete(),
