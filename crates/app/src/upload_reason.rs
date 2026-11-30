@@ -9,9 +9,12 @@
 
 /// 给一次上传失败配一句能照做的说明。
 ///
-/// `remote` 是用户看到的远程名，用来指明是哪一头拒绝的；`err` 是 rclone 的原文，
-/// 认不出来的照原样返回——原文里往往带着状态码和路径，删掉反而更难查。
-pub fn explain(remote: &str, err: &str) -> String {
+/// `remote` 是用户看到的远程名，用来指明是哪一头拒绝的；`err` 是失败本身，认不出来
+/// 的照原样返回——原文里往往带着状态码和路径，删掉反而更难查。收 `Display` 而不是
+/// `&str`，因为调用点拿到的是 `RcError`：它的 Display 形如 `operations/copyfile: 原文`，
+/// 既保留了服务端原话，也说清是哪一步失败的。
+pub fn explain(remote: &str, err: &impl std::fmt::Display) -> String {
+    let err = err.to_string();
     let lower = err.to_lowercase();
     let who = if remote.is_empty() {
         rcgui_i18n::t("服务器").to_string()
@@ -36,7 +39,7 @@ pub fn explain(remote: &str, err: &str) -> String {
     if lower.contains("507") || lower.contains("insufficient storage") {
         return rcgui_i18n::f("{} 拒绝了这次上传：服务端空间不足（507）。", &[&who]);
     }
-    err.to_string()
+    err
 }
 
 #[cfg(test)]
@@ -77,5 +80,19 @@ mod tests {
     #[test]
     fn a_missing_remote_name_falls_back_to_a_neutral_word() {
         assert!(explain("", "405 Method Not Allowed").contains("服务器"));
+    }
+
+    /// 调用点拿到的是 `RcError`。认不出的失败要原样透传，且不能把方法名吃掉——
+    /// 报错里少了 `operations/copyfile`，用户和日志都少一条线索。
+    #[test]
+    fn a_typed_error_keeps_the_method_name() {
+        let err = rcgui_rc::RcError::new(
+            rcgui_rc::RcErrorKind::Api,
+            "operations/copyfile",
+            "connection reset by peer",
+        );
+        let msg = explain("alist", &err);
+        assert!(msg.contains("operations/copyfile"), "{msg}");
+        assert!(msg.contains("connection reset by peer"), "{msg}");
     }
 }
