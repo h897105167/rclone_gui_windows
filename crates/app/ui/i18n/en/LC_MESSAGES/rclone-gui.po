@@ -1509,3 +1509,12 @@ msgstr "Registered, but points to another location: {} (re-register after moving
 
 msgid "注册表项存在但不完整，建议移除后重新注册"
 msgstr "The registry entry exists but is incomplete; remove it and register again"
+
+msgid "{} 拒绝接收这次上传（{}）：服务端把这个位置当成只读。AList 请在网页端打开该挂载的可写开关；如果这个网盘本身不支持 WebDAV 写入，只能在 AList 里改用它的上传接口。"
+msgstr "{} refused this upload ({}): the server treats that location as read-only. Turn on the mount's write permission in AList; if the storage itself cannot accept WebDAV uploads, use its upload API from AList instead."
+
+msgid "{} 拒绝了这次上传：服务端空间不足（507）。"
+msgstr "{} refused this upload: the server is out of space (507)."
+
+msgid "服务器"
+msgstr "the server"

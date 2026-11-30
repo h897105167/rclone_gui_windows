@@ -159,7 +159,7 @@ jobs:
         with:
           repository: h897105167/rcgui-plugin-kvault
           # Split the empty-path meaning between browsing and uploading
-          ref: 4bf4362d457a697cd912535f2d15be7a6b6e73da
+          ref: 2bc85d6f5b951563405d7455b56e84662e7248a5
           path: _kvault
 
       - name: 确认插件不在主工作区里

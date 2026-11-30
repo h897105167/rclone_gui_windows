@@ -384,6 +384,22 @@ impl Uploaded {
 
 /// 把一批本地路径发到插件管的远程。
 ///
+/// 插件收到的那份参数。
+///
+/// `path` 为空有两种来源：用户就站在远程根上，以及调用方根本没有目录可说（图床
+/// 选完文件直接传）。插件分不出这两者，所以宿主明说：带了 `path_given`，空路径
+/// 按真根办；没带（老宿主）插件才回落到自己配的上传目录。少了这个字段，用户在
+/// 文件页根目录上传的文件会悄悄落进上传目录，界面报成功、当前这一层却找不到。
+fn plugin_upload_args(remote: &str, dir: &str, file_name: &str, key: &str) -> Value {
+    json!({
+        "remote": remote,
+        "path": dir,
+        "file_name": file_name,
+        "file_key": key,
+        "path_given": true,
+    })
+}
+
 /// 每个文件单独授权给认领的插件（`http.upload` 的授权表按 `(插件, 栏位)`
 /// 记，一次挑选只放行一次发送），然后由插件自己拼 URL 与表单字段。
 /// 宿主只递过去「哪个文件、发到哪个目录、叫什么名字」。
@@ -428,12 +444,7 @@ pub async fn upload_paths(
             up.failed.push(format!("{}: {e}", fname));
             continue;
         }
-        let extra = json!({
-            "remote": remote,
-            "path": join_dir(dir, &rel),
-            "file_name": fname,
-            "file_key": key,
-        });
+        let extra = plugin_upload_args(remote, &join_dir(dir, &rel), &fname, &key);
         match forward(ctx, &owner, remote, UPLOAD, extra).await {
             Ok(v) => {
                 let name = v
@@ -588,12 +599,7 @@ pub async fn upload_file_owned(
         plugin: plugin.clone(),
         key: key.clone(),
     };
-    let extra = json!({
-        "remote": remote,
-        "path": dir,
-        "file_name": name,
-        "file_key": key,
-    });
+    let extra = plugin_upload_args(remote, &dir, &name, &key);
     forward(ctx, &owner, remote, UPLOAD, extra).await.map(Some)
 }
 
@@ -1007,6 +1013,27 @@ mod tests {
         let (level, msg) = up.report("相册");
         assert_eq!(level, 2);
         assert!(msg.contains("2/6") && msg.contains("另有 1 条"), "{msg}");
+    }
+
+    #[test]
+    fn a_root_upload_tells_the_plugin_the_path_was_given() {
+        // 空路径必须是「真根」而不是「没说」：少了这个字段，插件会把它换成自己
+        // 配的上传目录，用户在根上刚传的文件当场看不见。
+        let args = plugin_upload_args("vault", "", "a.png", "remote-0");
+        assert_eq!(args["path"], "");
+        assert_eq!(args["path_given"], true);
+        assert_eq!(args["file_name"], "a.png");
+        assert_eq!(args["file_key"], "remote-0");
+        assert_eq!(args["remote"], "vault");
+    }
+
+    #[test]
+    fn a_subfolder_upload_carries_the_subfolder_and_not_a_flag_that_hides_it() {
+        // 子目录上传也带 `path_given`：标志只回答「路径是不是我给的」，实际
+        // 目录仍原样送，插件不能因为看到标志就把路径丢回根。
+        let args = plugin_upload_args("vault", "album/2026", "b.png", "remote-1");
+        assert_eq!(args["path"], "album/2026");
+        assert_eq!(args["path_given"], true);
     }
 
     #[test]

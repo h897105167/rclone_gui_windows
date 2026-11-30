@@ -5495,6 +5495,11 @@ component SettingsView inherits Rectangle {
         Rectangle { height: 1px; background: ThemeG.border; }
         ScrollView {
         VerticalLayout {
+            // 绑到视口宽度：ScrollView 的内容区默认按子项「首选宽度」算，而这里
+            // 首选宽度是三张卡片各自的最小宽度之和，窗口一窄内容就比视口宽 ——
+            // 结果是整页只往右滚、控件被切在右边，这正是「设置页拉小窗口就乱」的
+            // 根因（同一处坑在 7242 行也踩过）。
+            width: parent.width;
             padding: 24px;
             spacing: 12px;
             // 卡片按自身高度从顶部往下排，多余空间留在最后一张卡下方。
@@ -5505,6 +5510,12 @@ component SettingsView inherits Rectangle {
             // HorizontalLayout 按内容 preferred 宽度分配，窄卡吃不满增量（实测）。
             GridLayout {
                 spacing: 12px;
+                // 列数跟着窗口宽度走：三列等分时每张卡只能拿到约三分之一宽度，
+                // 而卡片里最宽的一行（标签 + 下拉框、或三个复选框并排）本身就有
+                // 最小宽度，窗口不够宽时这一行放不下 —— 文字被裁、控件被挤出可视区。
+                // 窄窗口降到两列、一列，卡片改为上下排，代价是页面变长（可以纵向
+                // 滚动），换来的是内容不再横向溢出。
+                columns: root.width >= 1180px ? 3 : (root.width >= 820px ? 2 : 1);
                         if root.tab == 0 : Card {
                         title: @tr("外观与启动");
                         horizontal-stretch: 1;

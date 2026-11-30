@@ -290,10 +290,11 @@ async fn the_upload_reply_carries_the_site_link_and_the_dedupe_flag() {
     plugin_host::upload::revoke(PLUGIN_ID, key);
 }
 
-/// 没给路径的上传仍然落在这条远程配好的目录里。
+/// 没给路径、也没说「路径给过了」的上传，仍然落在这条远程配好的目录里。
 ///
-/// 图床选完文件就调 `remote.upload`，此时界面没有「当前目录」可传。所以空路径
-/// 对上传必须回退到配好的目录（这里假宿主配的是 `album`，真机上就是「上传图片
+/// 这就是老宿主的调用样子：图床选完文件直接调 `remote.upload`，不送
+/// `path_given`（见下面 `an_upload_at_the_real_root_…` 的说明）。空路径对这种
+/// 老调用必须回退到配好的目录（这里假宿主配的是 `album`，真机上就是「上传图片
 /// 路径」那种设置）。列目录那边相反：空路径必须真的是远程根，否则文件页顶部
 /// 写着远程根、列出来的却是上传目录那一层。
 #[tokio::test]
@@ -329,6 +330,51 @@ async fn an_upload_without_a_path_still_lands_in_the_configured_folder() {
         folder,
         Some("album"),
         "空路径上传没有落到配置的上传目录，图床的默认目录变了"
+    );
+    plugin_host::upload::revoke(PLUGIN_ID, key);
+}
+
+/// 用户站在远程根那一层按上传，文件就得落在根上，不能悄悄跑进上传目录。
+///
+/// 0.3.2 之前两边都用「空路径 = 没说」这一种意思，所以上传回退到配好的目录没
+/// 人察觉。0.3.2 让列目录把空路径当真正的远程根之后，文件页顶部写着根、上传却
+/// 落进 `album`，用户看到的是「报成功了，可这里没有这个文件」。宿主现在多送一个
+/// `path_given`：带了它，空路径就按真根处理；不带它（老宿主）仍旧回退，
+/// 图床那种「选完文件直接传」的调用行为不变。
+#[tokio::test]
+async fn an_upload_at_the_real_root_does_not_fall_back_to_the_upload_folder() {
+    let Some(h) = kvault_harness().await else {
+        eprintln!("{SKIP_NOTE}");
+        return;
+    };
+    let path = temp_file("root.png", b"\x89PNG\r\n\x1a\nfake-bytes");
+    let key = "it-real-root";
+    plugin_host::upload::grant(PLUGIN_ID, key, &path).expect("登记授权失败");
+
+    h.call(
+        "remote.upload",
+        json!({
+            "remote": "vault",
+            "path": "",
+            "path_given": true,
+            "file_name": "root.png",
+            "file_key": key,
+        }),
+    )
+    .await
+    .expect("remote.upload 调用失败");
+
+    let uploads = h.site.uploads();
+    assert_eq!(uploads.len(), 1, "站点应该恰好收到一次上传");
+    // 根目录上传不带 `folderPath`：带上空值，站点会当成一个名叫空的目录。
+    let folder = uploads[0]
+        .fields
+        .iter()
+        .find(|(name, _)| name == "folderPath")
+        .map(|(_, value)| value.as_str());
+    assert_eq!(
+        folder, None,
+        "用户站在根目录上传，文件却跑进了配置的上传目录"
     );
     plugin_host::upload::revoke(PLUGIN_ID, key);
 }
