@@ -65,7 +65,10 @@ fn exe_from_command(cmd: &str) -> PathBuf {
             return PathBuf::from(&rest[..end]);
         }
     }
-    cmd.split_whitespace().next().map(PathBuf::from).unwrap_or_default()
+    cmd.split_whitespace()
+        .next()
+        .map(PathBuf::from)
+        .unwrap_or_default()
 }
 
 /// verb 的显示文字（按当前界面语言）。注册后写死在注册表里。

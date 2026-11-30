@@ -30,10 +30,10 @@ mod refresh;
 mod remote_ops;
 mod remote_owners;
 mod remote_types;
+mod shell_menu;
 #[cfg(test)]
 mod source_scan;
 mod state;
-mod shell_menu;
 mod store;
 mod sync_tasks;
 mod sync_watch;
@@ -3529,15 +3529,19 @@ async fn copy_file_upload(
     dst_remote: &str,
     src_path: &Path,
 ) -> Result<bool, String> {
-    match client.copyfile(src_fs, src_remote, dst_fs, dst_remote).await {
+    match client
+        .copyfile(src_fs, src_remote, dst_fs, dst_remote)
+        .await
+    {
         Ok(()) => Ok(false),
         Err(e) => {
             let msg = e.to_string();
             let empty_local_file = std::fs::metadata(src_path)
                 .map(|m| m.is_file() && m.len() == 0)
                 .unwrap_or(false);
-            let is_teldrive_empty =
-                msg.contains("corrupted on transfer") && msg.contains("teldrive") && empty_local_file;
+            let is_teldrive_empty = msg.contains("corrupted on transfer")
+                && msg.contains("teldrive")
+                && empty_local_file;
             if !is_teldrive_empty {
                 return Err(msg);
             }
@@ -3586,7 +3590,9 @@ async fn rescue_dir_empty_files(
     let mut failed: Vec<String> = Vec::new();
     for (abs, fname, rel) in jobs {
         // 只补 0 字节普通文件；非空文件 sync/copy 已经传完，再传只会撞重名
-        let Ok(meta) = std::fs::metadata(&abs) else { continue };
+        let Ok(meta) = std::fs::metadata(&abs) else {
+            continue;
+        };
         if !meta.is_file() || meta.len() != 0 {
             continue;
         }
@@ -3914,7 +3920,10 @@ fn main() {
         if paths.is_empty() {
             // `--upload` 后面没有路径：不当成 shell 请求，也不进界面，
             // 直接按用法错误退出（命令行契约保持诚实）。
-            eprintln!("用法：{} --upload -- <路径…>", args.first().map(String::as_str).unwrap_or("rcgui"));
+            eprintln!(
+                "用法：{} --upload -- <路径…>",
+                args.first().map(String::as_str).unwrap_or("rcgui")
+            );
             std::process::exit(cli::EXIT_USAGE);
         }
         paths
@@ -4533,7 +4542,10 @@ fn shell_upload_store(paths: Vec<PathBuf>) {
 
 /// 取走会话（确认时调用；取走即清空，取消也是清空）。
 fn shell_upload_take() -> Vec<PathBuf> {
-    SHELL_UPLOAD.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+    SHELL_UPLOAD
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
 }
 
 /// 把右键菜单的当前注册状态写进设置页。
@@ -4579,7 +4591,10 @@ fn notify_shell_upload(paths: &[PathBuf]) {
             use std::io::{Read as _, Write as _};
             if s.write_all(&payload).is_ok() && s.flush().is_ok() {
                 let mut ack = [0u8; 2];
-                if s.read(&mut ack).map(|n| n >= 2 && &ack[..2] == b"ok").unwrap_or(false) {
+                if s.read(&mut ack)
+                    .map(|n| n >= 2 && &ack[..2] == b"ok")
+                    .unwrap_or(false)
+                {
                     return;
                 }
             }
@@ -4806,11 +4821,7 @@ fn notify_show() {
 /// 读取上限 64 KiB / 5 秒：路径列表再大也不该走这条通道，卡死或恶意客户端
 /// 最多浪费一个独立任务，不会拖住接收循环。回执在读完后、派发前发出：
 /// 发送方拿到 `ok` 就可以放心退出，上传动作由本实例异步继续。
-async fn handle_ipc_conn(
-    mut sock: tokio::net::TcpStream,
-    ctx: Arc<Ctx>,
-    ui: Weak<MainWindow>,
-) {
+async fn handle_ipc_conn(mut sock: tokio::net::TcpStream, ctx: Arc<Ctx>, ui: Weak<MainWindow>) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     const MAX_FRAME: usize = 64 * 1024;
     let read = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -5521,9 +5532,14 @@ async fn backend_main(ctx: Arc<Ctx>, ui: Weak<MainWindow>, rx: &mut mpsc::Unboun
                     startup_flow(&ctx2, &ui2).await;
                     persist::replay(&ctx2, &ui2).await;
                     if !shell_for_start.is_empty() {
-                        let _ =
-                            handle_cmd(&ctx2, &ui2, Cmd::ShellUpload { paths: shell_for_start })
-                                .await;
+                        let _ = handle_cmd(
+                            &ctx2,
+                            &ui2,
+                            Cmd::ShellUpload {
+                                paths: shell_for_start,
+                            },
+                        )
+                        .await;
                     }
                 });
             }
@@ -7364,9 +7380,9 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 let g = ui.global::<LocalG>();
                 g.set_up_external(true);
                 g.set_up_count(n);
-                g.set_up_dirs(ModelRc::from(Rc::new(VecModel::from(
-                    Vec::<MoveDir>::new(),
-                ))));
+                g.set_up_dirs(ModelRc::from(Rc::new(
+                    VecModel::from(Vec::<MoveDir>::new()),
+                )));
                 g.set_up_path("".into());
                 g.set_up_busy(true);
                 g.set_up_seq(g.get_up_seq() + 1);
@@ -7392,10 +7408,18 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 let _ = ui.invoke_open_ext_upload();
             });
             // 从所选远程的根目录列出子目录（seq 已推进，迟到结果按 seq 丢弃）
-            let seq = read_ui(ui, |ui| ui.global::<LocalG>().get_up_seq()).await.unwrap_or(1);
-            let _ =
-                Box::pin(handle_cmd(ctx, ui, Cmd::LocalUploadToList { path: String::new(), seq }))
-                    .await;
+            let seq = read_ui(ui, |ui| ui.global::<LocalG>().get_up_seq())
+                .await
+                .unwrap_or(1);
+            let _ = Box::pin(handle_cmd(
+                ctx,
+                ui,
+                Cmd::LocalUploadToList {
+                    path: String::new(),
+                    seq,
+                },
+            ))
+            .await;
             false
         }
         Cmd::ShellUploadTo { remote, dest } => {
@@ -7443,9 +7467,17 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             // 注册/移除只动自己名下的 verb 键（HKCU），不需要提权
             match shell_menu::register() {
                 Ok(exe) => {
-                    logging::event("info", "shell", &format!("右键菜单已注册：{}", exe.display()));
+                    logging::event(
+                        "info",
+                        "shell",
+                        &format!("右键菜单已注册：{}", exe.display()),
+                    );
                     set_shell_menu_status(ui).await;
-                    toast(ui, 1, rcgui_i18n::t("右键菜单已注册（资源管理器无需重启即可生效）"));
+                    toast(
+                        ui,
+                        1,
+                        rcgui_i18n::t("右键菜单已注册（资源管理器无需重启即可生效）"),
+                    );
                 }
                 Err(e) => toast(ui, 2, rcgui_i18n::f("注册失败: {}", &[&(e)])),
             }
@@ -8202,7 +8234,10 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 toast(
                     ui,
                     1,
-                    rcgui_i18n::f("已上传 {}/{} 项到 {}{}", &[&(ok), &(total), &(dest), &(extra)]),
+                    rcgui_i18n::f(
+                        "已上传 {}/{} 项到 {}{}",
+                        &[&(ok), &(total), &(dest), &(extra)],
+                    ),
                 );
             } else {
                 toast(
@@ -9876,7 +9911,8 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             let shell_status = shell_menu::status_text();
             let _ = ui.upgrade_in_event_loop(move |ui| {
                 ui.global::<SettingsG>().set_opt_port(port_text.into());
-                ui.global::<SettingsG>().set_shell_menu_status(shell_status.into());
+                ui.global::<SettingsG>()
+                    .set_shell_menu_status(shell_status.into());
             });
             let client = ctx.rc.client().await;
             match client.options_get().await {
