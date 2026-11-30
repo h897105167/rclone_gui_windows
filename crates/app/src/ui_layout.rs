@@ -369,16 +369,7 @@ fn the_settings_page_keeps_its_controls_inside_the_cards() {
             expect_single_line: false,
             expect_scroll: false,
         },
-        // 英文文案普遍比中文长，同样的卡片宽度最容易溢出。
-        Case {
-            name: "默认尺寸/英文",
-            width: 1200,
-            height: 760,
-            scale: 1.0,
-            english: true,
-            expect_single_line: false,
-            expect_scroll: false,
-        },
+        // 英文文案普遍比中文长。先量单列的英文基线，再拿它衡量两列会不会压窄。
         Case {
             name: "最小宽度/英文",
             width: 940,
@@ -387,6 +378,15 @@ fn the_settings_page_keeps_its_controls_inside_the_cards() {
             english: true,
             expect_single_line: true,
             expect_scroll: true,
+        },
+        Case {
+            name: "默认尺寸/英文",
+            width: 1200,
+            height: 760,
+            scale: 1.0,
+            english: true,
+            expect_single_line: false,
+            expect_scroll: false,
         },
         // 高分屏：证明缩放因子不会让布局失效（逻辑尺寸不变，几何也不该变）。
         Case {
@@ -400,12 +400,14 @@ fn the_settings_page_keeps_its_controls_inside_the_cards() {
         },
     ];
 
+    // 单列卡片里量到的宽度就是三个复选框的自然宽度，后面的窄卡片拿它当底线。
+    let mut natural: BTreeMap<(bool, &'static str), f32> = BTreeMap::new();
     for case in &cases {
-        check_case(case);
+        check_case(case, &mut natural);
     }
 }
 
-fn check_case(case: &Case) {
+fn check_case(case: &Case, natural: &mut BTreeMap<(bool, &'static str), f32>) {
     let ui = MainWindow::new().expect("MainWindow 构造失败");
     // 8 是设置页在侧栏里的序号；不切过去 SettingsView 根本不会被实例化，
     // 下面按 id 找元素会一个都找不到。
@@ -532,18 +534,32 @@ fn check_case(case: &Case) {
         boxes.push((local_id, item));
     }
     // 单列卡片（内容区约 640px）里三个复选框必须同一行；两列、三列卡片只有
-    // 428px / 357px，换行才是对的，那里只要求不越卡、最多两行。
+    // 四百多 / 三百多像素，挤不下就得换行。
     let rows = distinct_rows(&boxes);
     if case.expect_single_line {
         assert_eq!(
             rows, 1,
             "{tag}: 单列卡片里三个复选框排成了 {rows} 行，宽度本该够用"
         );
+        for (name, rect) in &boxes {
+            natural.insert((case.english, *name), rect.w);
+        }
     } else {
         assert!(
             rows <= 2,
             "{tag}: 卡片只有两列/三列宽，三个复选框却排成了 {rows} 行"
         );
+        // 挤不下又不换行，布局只能把框压窄，标签就成了省略号 —— 用户读不全，
+        // 这跟越界一样是坏结果，所以宽度也不许低于单列时量到的自然宽度。
+        for (name, rect) in &boxes {
+            if let Some(&needed) = natural.get(&(case.english, *name)) {
+                assert!(
+                    rect.w + EPS >= needed || rows >= 2,
+                    "{tag}: {name} 被压到 {:.1}px，单列时它要 {needed:.1}px，这一行又没有换行",
+                    rect.w
+                );
+            }
+        }
     }
     for i in 0..boxes.len() {
         for j in (i + 1)..boxes.len() {

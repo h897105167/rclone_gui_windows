@@ -5570,9 +5570,12 @@ component SettingsView inherits Rectangle {
                                 }
                                 Text { text: SettingsG.accents[SettingsG.accent-idx]; font-size: 12px; color: ThemeG.text-dim; vertical-alignment: center; }
                             }
-                            startup-row := HorizontalLayout {
+                            // 三个复选框放得下就并排，放不下就换行：卡片只有两列、
+                            // 三列宽时内容区不到 430px，并排会把标签压成省略号。
+                            startup-row := FlexboxLayout {
                                 spacing: 20px;
-                                height: 28px;
+                                flex-wrap: wrap;
+                                min-height: 28px;
                                 check-autostart := CheckBox { checked <=> SettingsG.autostart; text: @tr("开机自启"); toggled => { root.save(); } }
                                 check-silent := CheckBox { checked <=> SettingsG.silent; text: @tr("静默启动（仅托盘）"); toggled => { root.save(); } }
                                 check-close-tray := CheckBox {
@@ -5582,9 +5585,10 @@ component SettingsView inherits Rectangle {
                                 }
                             }
                             // 以管理员身份运行：切换即提示「软件将重启」，确认后按目标权限重启
-                            HorizontalLayout {
+                            FlexboxLayout {
                                 spacing: 12px;
-                                height: 28px;
+                                flex-wrap: wrap;
+                                min-height: 28px;
                                 CheckBox {
                                     checked <=> SettingsG.run-as-admin;
                                     text: @tr("以管理员身份运行");
