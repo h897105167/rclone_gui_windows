@@ -271,9 +271,10 @@ async fn the_upload_reply_carries_the_site_link_and_the_dedupe_flag() {
         .expect("remote.upload 调用失败");
 
     let link = got.get("link").and_then(Value::as_str).unwrap_or("");
-    // 站点在测试里回的是相对地址 `/f/a.png`，插件补全后才是能直接打开的链接。
+    // 站点在测试里回的是相对地址 `/f/cover.png`（它照着收到的文件名答），
+    // 插件补全后才是能直接打开的链接。
     assert!(
-        link.ends_with("/f/a.png"),
+        link.ends_with("/f/cover.png"),
         "直链应该来自站点的回复并补全成完整地址：{}",
         text_of(&got)
     );
@@ -285,6 +286,13 @@ async fn the_upload_reply_carries_the_site_link_and_the_dedupe_flag() {
         got.get("deduped").and_then(Value::as_bool),
         Some(false),
         "站点说这次不是重复文件，回包就该照实说：{}",
+        text_of(&got)
+    );
+    // 站点在回执里写了落点，插件就该原样交回来：后台靠它知道文件去了哪一层。
+    assert_eq!(
+        got.get("folder").and_then(Value::as_str),
+        Some("album"),
+        "站点说了落点，插件却没交回来：{}",
         text_of(&got)
     );
     plugin_host::upload::revoke(PLUGIN_ID, key);
@@ -418,6 +426,148 @@ async fn an_upload_inside_a_subfolder_keeps_that_subfolder() {
     plugin_host::upload::revoke(PLUGIN_ID, key);
 }
 
+/// 上传到底落在哪一层，要问站点自己，而不是只看请求里写了什么。
+///
+/// 只看 `folderPath` 字段，等于相信调用方自述：插件写错目录、站点把文件放到别处，
+/// 两种错都验不出来。这里让假站点把收到的文件真存进它的文件表，再列一遍
+/// ——站点说根上有它、上传目录里没有，才算落地正确。
+#[tokio::test]
+async fn a_root_upload_lands_in_the_site_root_and_not_in_the_upload_folder() {
+    let Some(h) = kvault_harness().await else {
+        eprintln!("{SKIP_NOTE}");
+        return;
+    };
+    let bytes: &[u8] = b"\x89PNG\r\n\x1a\nroot-bytes";
+    let path = temp_file("root.png", bytes);
+    let key = "it-root-lands";
+    plugin_host::upload::grant(PLUGIN_ID, key, &path).expect("登记授权失败");
+
+    h.call(
+        "remote.upload",
+        json!({
+            "remote": "vault",
+            "path": "",
+            "path_given": true,
+            "file_name": "root.png",
+            "file_key": key,
+        }),
+    )
+    .await
+    .expect("remote.upload 调用失败");
+
+    assert_eq!(
+        h.site.files_in(""),
+        vec!["root.png".to_string()],
+        "站点根这一层没有刚上传的文件"
+    );
+    assert!(
+        h.site.files_in("album").iter().all(|n| n != "root.png"),
+        "文件被放进了配置的上传目录，用户站在根上却看不到它"
+    );
+
+    // 再走一遍列目录：站点根上应该同时有那个目录和新文件。
+    let got = h
+        .call("remote.list", json!({ "remote": "vault", "path": "" }))
+        .await
+        .expect("remote.list 调用失败");
+    let names: Vec<String> = items_of(&got).into_iter().map(|(n, _)| n).collect();
+    assert!(
+        names.contains(&"root.png".to_string()),
+        "根目录列表里看不到刚上传的文件：{}",
+        text_of(&got)
+    );
+    plugin_host::upload::revoke(PLUGIN_ID, key);
+}
+
+/// 传进子目录的文件，站点上也只该出现在那个子目录里。
+#[tokio::test]
+async fn a_subfolder_upload_lands_in_that_subfolder_only() {
+    let Some(h) = kvault_harness().await else {
+        eprintln!("{SKIP_NOTE}");
+        return;
+    };
+    let bytes: &[u8] = b"\x89PNG\r\n\x1a\nsub-bytes";
+    let path = temp_file("cover.png", bytes);
+    let key = "it-subfolder-lands";
+    plugin_host::upload::grant(PLUGIN_ID, key, &path).expect("登记授权失败");
+
+    h.call(
+        "remote.upload",
+        json!({
+            "remote": "vault",
+            "path": "album/2026",
+            "file_name": "cover.png",
+            "file_key": key,
+        }),
+    )
+    .await
+    .expect("remote.upload 调用失败");
+
+    assert!(
+        h.site
+            .files_in("album/2026")
+            .contains(&"cover.png".to_string()),
+        "子目录里没有刚上传的文件：{:?}",
+        h.site.files_in("album/2026")
+    );
+    assert!(
+        h.site.files_in("album").iter().all(|n| n != "cover.png"),
+        "文件冒到了上一层目录，子目录里反而看不到"
+    );
+    plugin_host::upload::revoke(PLUGIN_ID, key);
+}
+
+/// 站点说「这个文件已经有了」时，落点可能是另一个目录。
+///
+/// 真实站点怎么划去重范围，插件这边看不出来，所以用例自己把假站点调成全站范围：
+/// 在 `archive` 传一份与 `album/photo.png` 同名同大小的文件，站点不会多存一份，
+/// 而是把 `album` 里那份交回来。插件要是把请求目录当成落点回给后台，后台就会
+/// 去 `archive` 找图片，而那里什么都没有。
+#[tokio::test]
+async fn a_site_that_dedupes_across_folders_hands_back_the_other_folder() {
+    let Some(h) = kvault_harness().await else {
+        eprintln!("{SKIP_NOTE}");
+        return;
+    };
+    h.site.dedupe_across_folders();
+    // `album/photo.png` 在假站点里是 10 字节，这里对齐到同一大小。
+    let path = temp_file("photo.png", b"0123456789");
+    let key = "it-dedupe-other-folder";
+    plugin_host::upload::grant(PLUGIN_ID, key, &path).expect("登记授权失败");
+
+    let got = h
+        .call(
+            "remote.upload",
+            json!({
+                "remote": "vault",
+                "path": "archive",
+                "file_name": "photo.png",
+                "file_key": key,
+            }),
+        )
+        .await
+        .expect("remote.upload 调用失败");
+
+    assert_eq!(
+        got.get("deduped").and_then(Value::as_bool),
+        Some(true),
+        "站点说这是重复文件，回包该照实说：{}",
+        text_of(&got)
+    );
+    assert!(
+        h.site.files_in("archive").is_empty(),
+        "站点没在 archive 存文件，插件却把落点说成 archive：{:?}",
+        h.site.files_in("archive")
+    );
+    assert_eq!(
+        got.get("folder").and_then(Value::as_str),
+        Some("album"),
+        "落点该听站点的（已有那份在 album）：{}",
+        text_of(&got)
+    );
+    plugin_host::upload::revoke(PLUGIN_ID, key);
+}
+
 #[tokio::test]
 async fn upload_without_a_picked_file_is_refused_before_any_request() {
     let Some(h) = kvault_harness().await else {
@@ -468,6 +618,22 @@ async fn delete_reports_what_went_and_what_was_already_gone() {
     assert!(
         body.contains("already-gone.txt"),
         "回包里没提到没找到的文件：{body}"
+    );
+
+    // 回包说删了不算数：假站点真把它从文件表里拿掉了，再列一遍目录也不该有它。
+    let listed = h
+        .call("remote.list", json!({ "remote": "vault", "path": "album" }))
+        .await
+        .expect("remote.list 调用失败");
+    let names: Vec<String> = items_of(&listed).into_iter().map(|(n, _)| n).collect();
+    assert!(
+        !names.contains(&"photo.png".to_string()),
+        "删掉的文件还在目录列表里：{}",
+        text_of(&listed)
+    );
+    assert!(
+        h.site.files_in("album").iter().all(|n| n != "photo.png"),
+        "站点文件表里还留着删掉的那条"
     );
 }
 
