@@ -64,6 +64,10 @@ windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Thre
 # 真实矩形，用来发现「窗口变窄时控件被挤出卡片」这类只能靠渲染才看得见的问题。
 # 版本写死到 patch：它和 `slint` 必须共用同一份 `i-slint-core`，否则元素句柄
 # 里的类型来自另一个 crate 实例，测试代码根本编译不过。升级 slint 时同步改这里。
-# 不额外开特性：默认配置下这个后端用自带的渲染器实现（只算文字尺寸），
-# `show()` 照样把窗口尺寸写给根元素，控件矩形就能读出来。
-i-slint-backend-testing = "=1.18.1"
+# 默认特性下这个后端用自带的渲染器实现（只算文字尺寸），`show()` 照样把窗口
+# 尺寸写给根元素，控件矩形就能读出来。
+#
+# `internal` 是为 `mock_elapsed_time` 开的：ScrollView 收到滚轮后是 180ms 的缓动
+# （i-slint-core 的 WHEEL_SCROLL_DURATION），设置页要滚到第二屏才能看见下面的卡片，
+# 不推进测试时钟就会读到滚动前的坐标。这个特性是空的，不引入任何依赖。
+i-slint-backend-testing = { version = "=1.18.1", features = ["internal"] }

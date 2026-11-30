@@ -11,6 +11,13 @@
 //! - 文字超出自身单元格时（`Text` 的矩形仍等于单元格）看不出来。
 //! - 没有截图比对，配色、描边、抗锯齿一律未验。
 //! - DPI 只切换缩放因子；逻辑尺寸不变时几何也不会变，这里主要证明高分屏下不炸。
+//!
+//! 取样要跟着视口走：`find_all()` 不返回滚出视口的元素（那里的可见性判断是
+//! 裁剪矩形相交，不是控件的 `visible` 属性），所以矮窗口下第三张卡一开始
+//! 根本不在结果里。测试因此逐屏滚动取样，把每屏的矩形都换算成相对内容区
+//! 左上角的坐标再比较；第三张卡「滚下去才出现」本身就是矮窗口仍能滚到它的证据。
+
+use std::collections::BTreeMap;
 
 use i_slint_backend_testing::{ElementHandle, ElementQuery};
 use slint::ComponentHandle;
@@ -19,6 +26,12 @@ use crate::{MainWindow, NavG};
 
 /// 浮点比较的容差（逻辑像素）。布局求解会留下亚像素误差。
 const EPS: f32 = 0.5;
+
+/// 常规页三张卡的内容区 id，按界面上从左到右的顺序。
+const CARD_IDS: [&str; 3] = ["appearance-body", "light-body", "shell-body"];
+
+/// 滚动取样最多走这么多屏。正常内容两三屏就到底，超出说明视口没跟着动。
+const MAX_PASSES: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
 struct Rect {
@@ -37,6 +50,16 @@ impl Rect {
             y: position.y,
             w: size.width,
             h: size.height,
+        }
+    }
+
+    /// 平移到以 `(dx, dy)` 为原点，用来把绝对坐标换成相对内容区的坐标。
+    fn shifted(&self, dx: f32, dy: f32) -> Self {
+        Self {
+            x: self.x + dx,
+            y: self.y + dy,
+            w: self.w,
+            h: self.h,
         }
     }
 
@@ -68,11 +91,11 @@ impl Rect {
     }
 }
 
-/// 按局部 id 找元素。
+/// 按局部 id 找元素；看不见（滚出视口）或没有就返回 `None`。
 ///
 /// 不用 `find_by_element_id` 是因为它要求写全 `组件名::局部id`，而组件名属于
-/// 编译期细节；这里只匹配 `::局部id` 后缀，并断言唯一命中，撞名会立刻失败。
-fn by_id(ui: &MainWindow, local_id: &str) -> ElementHandle {
+/// 编译期细节；这里只匹配 `::局部id` 后缀，撞名（大于一个命中）照样立刻失败。
+fn find_one(ui: &MainWindow, local_id: &str) -> Option<ElementHandle> {
     let suffix = format!("::{local_id}");
     let hits: Vec<ElementHandle> = ElementQuery::from_root(ui)
         .find_all()
@@ -83,13 +106,58 @@ fn by_id(ui: &MainWindow, local_id: &str) -> ElementHandle {
                 .is_some_and(|id| id.as_str().ends_with(suffix.as_str()))
         })
         .collect();
-    assert_eq!(
+    assert!(
+        hits.len() <= 1,
+        "id 以 {suffix} 结尾的元素不该重复，实际 {} 个。{}",
         hits.len(),
-        1,
-        "id 以 {suffix} 结尾的元素应当唯一，实际 {} 个（debug info 没开时这里是 0）",
-        hits.len()
+        describe_tree(ui)
     );
-    hits.into_iter().next().expect("刚断言过长度为一")
+    hits.into_iter().next()
+}
+
+/// 找那些不论滚到哪都该出现的元素（视口本身、内容区）。
+fn by_id(ui: &MainWindow, local_id: &str) -> ElementHandle {
+    find_one(ui, local_id).unwrap_or_else(|| {
+        panic!(
+            "找不到 id 以 ::{local_id} 结尾的元素：既没进树，也可能滚出了视口。{}",
+            describe_tree(ui)
+        )
+    })
+}
+
+/// 查找失败时要的现场：树里到底有哪些元素、各自带的第一个 id 是什么。
+///
+/// 每个元素可以带多个 id，而 `ElementHandle::id()` 只返回第一个，所以这里
+/// 打印的是「第一个 id」——若某个 id 明明写了却没被找到，看这份清单就知道
+/// 它是被别的 id 顶掉了，还是根本没进树。
+fn describe_tree(ui: &MainWindow) -> String {
+    const SHOWN: usize = 160;
+    let mut names: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    let mut anonymous = 0usize;
+    for element in ElementQuery::from_root(ui).find_all() {
+        total += 1;
+        let Some(id) = element.id().filter(|id| !id.as_str().is_empty()) else {
+            anonymous += 1;
+            continue;
+        };
+        let entry = match element.type_name() {
+            Some(type_name) => format!("{type_name}[{id}]"),
+            None => id.to_string(),
+        };
+        if !names.contains(&entry) {
+            names.push(entry);
+        }
+    }
+    if total == 0 {
+        return "树里一个元素都没有：测试后端没装上，或构建没开 debug info".to_string();
+    }
+    let listed = names.len().min(SHOWN);
+    format!(
+        "树里共 {total} 个元素，其中 {anonymous} 个没有 id，另有 {} 个不同 id（列前 {listed} 个）：{}",
+        names.len(),
+        names.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ")
+    )
 }
 
 fn name_of(element: &ElementHandle) -> String {
@@ -97,6 +165,112 @@ fn name_of(element: &ElementHandle) -> String {
         .id()
         .map(|id| id.to_string())
         .unwrap_or_else(|| "<无 id>".to_string())
+}
+
+/// 一张卡片在某次取样里的样子：内容区矩形，加上当时看得见的后代元素。
+struct Card {
+    rect: Rect,
+    /// 后代元素的 (id 或 `<无 id>`，相对内容区左上角的矩形)。
+    parts: Vec<(String, Rect)>,
+}
+
+/// 在卡片记到的后代里按局部 id 找矩形。
+fn part_rect(card: &Card, local_id: &str) -> Option<Rect> {
+    let suffix = format!("::{local_id}");
+    let hits: Vec<Rect> = card
+        .parts
+        .iter()
+        .filter(|(name, _)| name.ends_with(suffix.as_str()))
+        .map(|(_, rect)| *rect)
+        .collect();
+    assert!(
+        hits.len() <= 1,
+        "卡片里 id 以 {suffix} 结尾的元素记到了 {} 份",
+        hits.len()
+    );
+    hits.into_iter().next()
+}
+
+/// 逐屏取样攒下来的几何，坐标都相对内容区左上角。
+#[derive(Default)]
+struct Seen {
+    viewport: Option<Rect>,
+    page: Option<Rect>,
+    cards: BTreeMap<&'static str, Card>,
+}
+
+impl Seen {
+    /// 记下当前滚动位置上看得见的东西，返回内容区顶边的绝对 y。
+    ///
+    /// 返回 `None` 表示连内容区都看不见，说明布局没算出来，调用方据此报错。
+    fn record(&mut self, ui: &MainWindow) -> Option<f32> {
+        let page = Rect::of(&find_one(ui, "settings-body")?);
+        if self.page.is_none() && !page.is_empty() {
+            self.page = Some(page.shifted(-page.x, -page.y));
+        }
+        if self.viewport.is_none() {
+            if let Some(rect) = find_one(ui, "settings-scroll").map(|element| Rect::of(&element)) {
+                if !rect.is_empty() {
+                    self.viewport = Some(rect);
+                }
+            }
+        }
+
+        for card_id in CARD_IDS {
+            let Some(element) = find_one(ui, card_id) else {
+                continue;
+            };
+            let rect = Rect::of(&element).shifted(-page.x, -page.y);
+            if rect.is_empty() {
+                continue;
+            }
+            let card = self.cards.entry(card_id).or_insert_with(|| Card {
+                rect,
+                parts: Vec::new(),
+            });
+            for part in element.query_descendants().find_all() {
+                let part_rect = Rect::of(&part).shifted(-page.x, -page.y);
+                if part_rect.is_empty() {
+                    continue;
+                }
+                let name = name_of(&part);
+                let seen_before = card.parts.iter().any(|(seen, rect)| {
+                    *seen == name
+                        && (rect.x - part_rect.x).abs() <= EPS
+                        && (rect.y - part_rect.y).abs() <= EPS
+                        && (rect.w - part_rect.w).abs() <= EPS
+                        && (rect.h - part_rect.h).abs() <= EPS
+                });
+                if !seen_before {
+                    card.parts.push((name, part_rect));
+                }
+            }
+        }
+
+        Some(page.y)
+    }
+
+    fn complete(&self) -> bool {
+        self.viewport.is_some()
+            && self.page.is_some()
+            && CARD_IDS.iter().all(|&id| self.cards.contains_key(id))
+    }
+
+    fn missing(&self) -> String {
+        let mut missing: Vec<&str> = Vec::new();
+        if self.viewport.is_none() {
+            missing.push("settings-scroll");
+        }
+        if self.page.is_none() {
+            missing.push("settings-body");
+        }
+        for id in CARD_IDS {
+            if !self.cards.contains_key(id) {
+                missing.push(id);
+            }
+        }
+        missing.join("、")
+    }
 }
 
 struct Case {
@@ -210,16 +384,60 @@ fn check_case(case: &Case) {
         case.name, case.width, case.height, case.scale
     );
 
-    let page = Rect::of(&by_id(&ui, "settings-body"));
-    let viewport = Rect::of(&by_id(&ui, "settings-scroll"));
+    // 分屏取样：滚出视口的元素不在 find_all() 的结果里，只有滚到它才看得见。
+    let scroll = by_id(&ui, "settings-scroll");
+    let mut seen = Seen::default();
+    let mut previous: Option<f32> = None;
+    let mut step = 0.0f32;
+    for pass in 1..=MAX_PASSES {
+        let y = seen.record(&ui).unwrap_or_else(|| {
+            panic!(
+                "{tag}: 第 {pass} 屏连内容区都看不见，布局没算出来\
+                 （检查 build.rs 是否开了 debug info）。{}",
+                describe_tree(&ui)
+            )
+        });
+        // 先判齐没齐：补齐之后位置不动是正常的（已经到底），不算「滚不动」。
+        let complete = seen.complete();
+        if let Some(previous) = previous {
+            // 往下滚，内容区顶边只会变小；没齐又不变就是已经到底、剩下的拿不到。
+            if !complete {
+                assert!(
+                    y < previous - EPS,
+                    "{tag}: 滚到底还缺 {}（内容顶边停在 {y:.1}）。{}",
+                    seen.missing(),
+                    describe_tree(&ui)
+                );
+            }
+        }
+        previous = Some(y);
+        if complete {
+            break;
+        }
+        assert!(
+            pass < MAX_PASSES,
+            "{tag}: 取样 {pass} 屏仍缺 {}。{}",
+            seen.missing(),
+            describe_tree(&ui)
+        );
+        if step == 0.0 {
+            // 屏与屏之间留四成重叠，免得正好卡在接缝里的控件两屏都没记到。
+            step = (seen.viewport.map_or(600.0, |viewport| viewport.h) * 0.6).max(48.0);
+        }
+        scroll.scroll(0.0, step);
+        // 滚轮滚动是 180ms 的缓动（i-slint-core items/flickable.rs 的
+        // WHEEL_SCROLL_DURATION），不等它走完就读位置会读到滚动前的坐标。
+        i_slint_backend_testing::mock_elapsed_time(220);
+    }
     assert!(
-        !viewport.is_empty(),
-        "{tag}: 设置页滚动区没有尺寸，布局根本没算（检查 build.rs 是否开了 debug info）"
+        seen.complete(),
+        "{tag}: 取样 {MAX_PASSES} 屏仍缺 {}。{}",
+        seen.missing(),
+        describe_tree(&ui)
     );
-    assert!(
-        !page.is_empty(),
-        "{tag}: 设置页内容区没有尺寸，常规页可能没挂上"
-    );
+
+    let viewport = seen.viewport.expect("取样成功时视口一定记到了");
+    let page = seen.page.expect("取样成功时内容区一定记到了");
     assert!(
         page.w <= viewport.w + EPS,
         "{tag}: 内容宽 {:.1} 超过视口宽 {:.1}，整页只能往右滚、右侧控件被切",
@@ -228,30 +446,32 @@ fn check_case(case: &Case) {
     );
 
     let mut cards: Vec<(&str, Rect)> = Vec::new();
-    for local_id in ["appearance-body", "light-body", "shell-body"] {
-        let card = by_id(&ui, local_id);
-        let card_rect = Rect::of(&card);
+    for card_id in CARD_IDS {
+        let card = seen
+            .cards
+            .get(card_id)
+            .unwrap_or_else(|| panic!("{tag}: 卡片 {card_id} 滚遍全页也没出现"));
         assert!(
-            !card_rect.is_empty(),
-            "{tag}: {local_id} 没有尺寸，卡片没排上"
+            !card.rect.is_empty(),
+            "{tag}: {card_id} 没有尺寸，卡片没排上"
         );
         assert!(
-            page.contains(&card_rect),
-            "{tag}: {local_id} 落在页面内容区之外：{card_rect:?} 不在 {page:?} 内"
+            page.contains(&card.rect),
+            "{tag}: {card_id} 落在页面内容区之外：{:?} 不在 {page:?} 内",
+            card.rect
         );
-
-        for child in card.query_descendants().find_all() {
-            let child_rect = Rect::of(&child);
-            if child_rect.is_empty() {
-                continue;
-            }
+        assert!(
+            !card.parts.is_empty(),
+            "{tag}: {card_id} 里一个可见元素都没记到，这条断言等于没做"
+        );
+        for (name, part) in &card.parts {
             assert!(
-                card_rect.contains(&child_rect),
-                "{tag}: {local_id} 里的 {} 被挤出卡片：{child_rect:?} 超出 {card_rect:?}",
-                name_of(&child)
+                card.rect.contains(part),
+                "{tag}: {card_id} 里的 {name} 被挤出卡片：{part:?} 超出 {:?}",
+                card.rect
             );
         }
-        cards.push((local_id, card_rect));
+        cards.push((card_id, card.rect));
     }
 
     // 卡片之间不许互相压住。body 相对卡片四周各缩进 16px，所以 body 不相交
@@ -268,16 +488,30 @@ fn check_case(case: &Case) {
     }
 
     // 三个复选框并排是首卡里最宽的一行，单独再验一遍行内关系。
-    let row = Rect::of(&by_id(&ui, "startup-row"));
+    let appearance = seen
+        .cards
+        .get("appearance-body")
+        .expect("三张卡都在才会走到这里");
+    let row = part_rect(appearance, "startup-row")
+        .unwrap_or_else(|| panic!("{tag}: 首卡里找不到 startup-row 的矩形"));
     let mut boxes: Vec<(&str, Rect)> = Vec::new();
     for local_id in ["check-autostart", "check-silent", "check-close-tray"] {
-        let item = Rect::of(&by_id(&ui, local_id));
+        let item = part_rect(appearance, local_id)
+            .unwrap_or_else(|| panic!("{tag}: 首卡里找不到 {local_id} 的矩形"));
         assert!(!item.is_empty(), "{tag}: {local_id} 没有尺寸，复选框没排上");
         assert!(
             row.contains(&item),
             "{tag}: {local_id} 超出所在行：{item:?} 不在 {row:?} 内"
         );
         boxes.push((local_id, item));
+    }
+    let top = boxes[0].1.y;
+    for (name, rect) in &boxes {
+        assert!(
+            (rect.y - top).abs() <= EPS,
+            "{tag}: {name} 没和另外两个复选框落在同一行（y {:.1}，另两个在 {top:.1}）",
+            rect.y
+        );
     }
     for i in 0..boxes.len() {
         for j in (i + 1)..boxes.len() {
@@ -290,18 +524,6 @@ fn check_case(case: &Case) {
         }
     }
 
-    // 内容比视口高时必须真的能滚到最后一屏，否则底部控件永远看不见。
-    let content_bottom = cards.iter().map(|(_, r)| r.bottom()).fold(0.0, f32::max);
-    if content_bottom > viewport.bottom() + EPS {
-        let scroll = by_id(&ui, "settings-scroll");
-        let before = Rect::of(&by_id(&ui, "settings-body")).y;
-        scroll.scroll(0.0, 400.0);
-        let after = Rect::of(&by_id(&ui, "settings-body")).y;
-        assert!(
-            after < before - EPS,
-            "{tag}: 内容底边 {content_bottom:.1} 超出视口底边 {:.1}，但滚动没有生效\
-             （内容顶边 {before:.1} → {after:.1}），底部卡片无法到达",
-            viewport.bottom()
-        );
-    }
+    // 内容比视口高时，「第三张卡要滚下去才出现」本身就是滚得到的证据：
+    // 取样循环一旦滚不动，会在「滚到底还缺 …」那条断言上直接失败。
 }
