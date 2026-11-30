@@ -467,6 +467,8 @@ pub async fn start_managed_core(ctx: &Arc<Ctx>) -> Option<String> {
         config: core::default_config_path(),
         log_file: crate::logging::log_dir(&data).join("rclone.log"),
         extra_args: Vec::new(),
+        // 0 = 自动挑空闲端口；非 0 = 用户固定的端口（冲突时报独立错误）
+        port: std::num::NonZeroU16::new(cfg.core.port),
     };
     match ctx.maint.core.start(&spec) {
         Ok(()) => match ctx.maint.core.endpoint() {

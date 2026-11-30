@@ -401,6 +401,14 @@ export global LocalG {
     /// 右键命中的本机行（「上传到…」回调要读）
     in-out property <int> op-idx: -1;
     in-out property <string> op-name: "";
+    // ---------------- 资源管理器右键上传（shell 集成） ----------------
+    /// 对话框处于「外部路径」模式：待上传项来自资源管理器右键（不在本机列表里），
+    /// 确认走 ext-upload-confirm，远程由选择框决定，不跟随文件页选中。
+    in-out property <bool> up-external: false;
+    /// 外部上传会话可选的远程（打开会话时从 RemotesG 拷贝——文件页可能还没打开过）。
+    in-out property <[string]> up-remotes: [];
+    /// 外部上传会话选中的远程（up-remotes 的下标）。
+    in-out property <int> up-remote-idx: 0;
     in-out property <bool> op-is-dir: false;
 }
 
@@ -605,6 +613,10 @@ export global SettingsG {
     in-out property <string> opt-transfers: "";
     in-out property <string> opt-checkers: "";
     in-out property <string> opt-tpslimit: "";
+    /// 托管内核的固定 RC 端口（空串/0 = 自动挑空闲端口）。启动参数，与"立即生效"的运行参数分开。
+    in-out property <string> opt-port: "";
+    /// 资源管理器右键菜单的注册状态说明（进设置页时由 Rust 侧刷新）
+    in-out property <string> shell-menu-status: "";
     in-out property <[string]> log-levels: ["DEBUG", "INFO", "NOTICE", "ERROR"];
     in-out property <int> log-level-idx: 1;
 
@@ -2075,6 +2087,8 @@ component FilesView inherits Rectangle {
     callback move-confirm;
     // 上传：打开资源管理器选文件，上传到当前目录（支持多选）
     callback upload-pick;
+    // 上传文件夹：打开资源管理器选文件夹（支持多选），整个文件夹原样上传
+    callback upload-folder-pick;
     // 排序：key = "name" | "size"；再次点同一键反向
     callback sort-by(string);
     // 多选模式开关 / 全选 / 反选 / 勾选单行（shift 表示范围选择）
@@ -2171,6 +2185,12 @@ component FilesView inherits Rectangle {
                 primary: true;
                 disabled: !root.can-operate;
                 clicked => { root.upload-pick(); }
+            }
+            PillBtn {
+                label: @tr("上传文件夹");
+                compact: true;
+                disabled: !root.can-operate;
+                clicked => { root.upload-folder-pick(); }
             }
             PillBtn { label: @tr("新建文件夹"); compact: true; disabled: !root.can-operate; clicked => { root.mkdir(); } }
             if !FilesG.multi : PillBtn { label: @tr("多选"); compact: true; disabled: !root.can-operate; clicked => { root.multi-toggle(); } }
@@ -5435,6 +5455,10 @@ component SettingsView inherits Rectangle {
     callback save;
     callback pick-exe;
     callback options-save;
+    callback options-save-port;
+    // 资源管理器集成（右键上传）：注册 / 移除
+    callback shell-menu-register;
+    callback shell-menu-remove;
     // 档案导入导出（阶段 5A）
     callback conf-export;
     callback conf-import-preview;
@@ -5477,127 +5501,162 @@ component SettingsView inherits Rectangle {
             // 不这样写的话，Slint 的默认 alignment 是 stretch，会把滚动区多出来的高度
             // 平均分给每张卡，看起来就像卡片之间空了一大段（实测约 195px）。
             alignment: LayoutAlignment.start;
-            HorizontalLayout {
+            // GridLayout 等列：三张卡各占一列，横向拉窗口时增量均摊；
+            // HorizontalLayout 按内容 preferred 宽度分配，窄卡吃不满增量（实测）。
+            GridLayout {
                 spacing: 12px;
-                if root.tab == 0 : Card {
-                    title: @tr("外观与启动");
-                    horizontal-stretch: 1;
-                    VerticalLayout {
-                        spacing: 10px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            height: 32px;
-                            FieldLabel { text: @tr("主题"); width: 46px; vertical-alignment: center; }
-                            ComboBox {
-                                accessible-label: @tr("主题");
-                                width: 160px;
-                                model: SettingsG.themes;
-                                current-index <=> SettingsG.theme-idx;
-                                changed current-index => { root.save(); }
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            height: 32px;
-                            FieldLabel { text: @tr("语言"); width: 46px; vertical-alignment: center; }
-                            ComboBox {
-                                accessible-label: @tr("语言");
-                                width: 160px;
-                                model: SettingsG.languages;
-                                current-index <=> SettingsG.language-idx;
-                                changed current-index => { root.save(); }
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            height: 26px;
-                            FieldLabel { text: @tr("强调色"); width: 46px; vertical-alignment: center; }
-                            for c[i] in [#1f6feb, #238636, #8957e5, #d4760a] : Rectangle {
-                                width: 22px;
-                                height: 22px;
-                                border-radius: 11px;
-                                background: c;
-                                border-width: SettingsG.accent-idx == i ? 2px : 0px;
-                                border-color: ThemeG.text;
-                                ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { SettingsG.accent-idx = i; root.save(); }
+                        if root.tab == 0 : Card {
+                        title: @tr("外观与启动");
+                        horizontal-stretch: 1;
+                        VerticalLayout {
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 32px;
+                                FieldLabel { text: @tr("主题"); width: 46px; vertical-alignment: center; }
+                                ComboBox {
+                                    accessible-label: @tr("主题");
+                                    width: 160px;
+                                    model: SettingsG.themes;
+                                    current-index <=> SettingsG.theme-idx;
+                                    changed current-index => { root.save(); }
                                 }
                             }
-                            Text { text: SettingsG.accents[SettingsG.accent-idx]; font-size: 12px; color: ThemeG.text-dim; vertical-alignment: center; }
-                        }
-                        HorizontalLayout {
-                            spacing: 20px;
-                            height: 28px;
-                            CheckBox { checked <=> SettingsG.autostart; text: @tr("开机自启"); toggled => { root.save(); } }
-                            CheckBox { checked <=> SettingsG.silent; text: @tr("静默启动（仅托盘）"); toggled => { root.save(); } }
-                            CheckBox {
-                                checked <=> SettingsG.close-to-tray;
-                                text: @tr("关闭窗口时隐藏到托盘区");
-                                toggled => { root.save(); }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 32px;
+                                FieldLabel { text: @tr("语言"); width: 46px; vertical-alignment: center; }
+                                ComboBox {
+                                    accessible-label: @tr("语言");
+                                    width: 160px;
+                                    model: SettingsG.languages;
+                                    current-index <=> SettingsG.language-idx;
+                                    changed current-index => { root.save(); }
+                                }
                             }
-                        }
-                        // 以管理员身份运行：切换即提示「软件将重启」，确认后按目标权限重启
-                        HorizontalLayout {
-                            spacing: 12px;
-                            height: 28px;
-                            CheckBox {
-                                checked <=> SettingsG.run-as-admin;
-                                text: @tr("以管理员身份运行");
-                                toggled => { root.admin-toggle(); }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 26px;
+                                FieldLabel { text: @tr("强调色"); width: 46px; vertical-alignment: center; }
+                                for c[i] in [#1f6feb, #238636, #8957e5, #d4760a] : Rectangle {
+                                    width: 22px;
+                                    height: 22px;
+                                    border-radius: 11px;
+                                    background: c;
+                                    border-width: SettingsG.accent-idx == i ? 2px : 0px;
+                                    border-color: ThemeG.text;
+                                    ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { SettingsG.accent-idx = i; root.save(); }
+                                    }
+                                }
+                                Text { text: SettingsG.accents[SettingsG.accent-idx]; font-size: 12px; color: ThemeG.text-dim; vertical-alignment: center; }
                             }
-                            Text {
-                                text: @tr("切换权限会重启软件（当前窗口先关闭）");
-                                font-size: 11px;
-                                color: ThemeG.text-dim;
-                                vertical-alignment: center;
+                            HorizontalLayout {
+                                spacing: 20px;
+                                height: 28px;
+                                CheckBox { checked <=> SettingsG.autostart; text: @tr("开机自启"); toggled => { root.save(); } }
+                                CheckBox { checked <=> SettingsG.silent; text: @tr("静默启动（仅托盘）"); toggled => { root.save(); } }
+                                CheckBox {
+                                    checked <=> SettingsG.close-to-tray;
+                                    text: @tr("关闭窗口时隐藏到托盘区");
+                                    toggled => { root.save(); }
+                                }
+                            }
+                            // 以管理员身份运行：切换即提示「软件将重启」，确认后按目标权限重启
+                            HorizontalLayout {
+                                spacing: 12px;
+                                height: 28px;
+                                CheckBox {
+                                    checked <=> SettingsG.run-as-admin;
+                                    text: @tr("以管理员身份运行");
+                                    toggled => { root.admin-toggle(); }
+                                }
+                                Text {
+                                    text: @tr("切换权限会重启软件（当前窗口先关闭）");
+                                    font-size: 11px;
+                                    color: ThemeG.text-dim;
+                                    vertical-alignment: center;
+                                }
                             }
                         }
                     }
-                }
-                // 轻量模式：窗口藏到托盘一段时间后，停掉界面刷新，内存和 CPU 省下来。
-                // 停的只是界面：内核进程、正在传输的任务、定时同步都照常跑；
-                // 重新显示窗口时立刻恢复刷新，把回收掉的缓存重建出来。
+                    // 轻量模式：窗口藏到托盘一段时间后，停掉界面刷新，内存和 CPU 省下来。
+                    // 停的只是界面：内核进程、正在传输的任务、定时同步都照常跑；
+                    // 重新显示窗口时立刻恢复刷新，把回收掉的缓存重建出来。
                 if root.tab == 0 : Card {
-                    title: @tr("轻量模式");
-                    horizontal-stretch: 1;
+                        title: @tr("轻量模式");
+                        horizontal-stretch: 1;
+                        VerticalLayout {
+                            spacing: 10px;
+                            CheckBox {
+                                checked <=> MaintenanceG.lightweight-enabled;
+                                text: @tr("启用轻量模式");
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                height: 32px;
+                                FieldLabel { text: @tr("隐藏到托盘后"); width: 96px; vertical-alignment: center; }
+                                SpinBox {
+                                    accessible-label: @tr("轻量模式分钟");
+                                    width: 120px;
+                                    value <=> MaintenanceG.lightweight-minutes;
+                                    minimum: 1;
+                                    maximum: 240;
+                                    enabled: MaintenanceG.lightweight-enabled;
+                                }
+                                Text {
+                                    text: @tr("分钟进入轻量模式");
+                                    font-size: 12px;
+                                    color: ThemeG.text-dim;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Rectangle {}
+                            }
+                            Text {
+                                text: @tr("进入后停止界面刷新并回收可重建的缓存；内核、正在进行的传输与定时同步继续运行，重新打开窗口即恢复。");
+                                font-size: 12px;
+                                color: ThemeG.text-dim;
+                                wrap: word-wrap;
+                                // Text 没有 enabled，关掉开关时压暗表示「当前不生效」
+                                opacity: MaintenanceG.lightweight-enabled ? 1 : 0.55;
+                            }
+                        }
+                    }
+                if root.tab == 0 : Card {
+                    title: @tr("资源管理器集成（右键上传）");
                     VerticalLayout {
                         spacing: 10px;
-                        CheckBox {
-                            checked <=> MaintenanceG.lightweight-enabled;
-                            text: @tr("启用轻量模式");
-                        }
                         HorizontalLayout {
                             spacing: 8px;
                             height: 32px;
-                            FieldLabel { text: @tr("隐藏到托盘后"); width: 96px; vertical-alignment: center; }
-                            SpinBox {
-                                accessible-label: @tr("轻量模式分钟");
-                                width: 120px;
-                                value <=> MaintenanceG.lightweight-minutes;
-                                minimum: 1;
-                                maximum: 240;
-                                enabled: MaintenanceG.lightweight-enabled;
-                            }
+                            FieldLabel { text: @tr("状态"); width: 60px; vertical-alignment: center; }
                             Text {
-                                text: @tr("分钟进入轻量模式");
+                                text: SettingsG.shell-menu-status;
                                 font-size: 12px;
                                 color: ThemeG.text-dim;
                                 vertical-alignment: center;
+                                wrap: word-wrap;
                                 overflow: elide;
+                                horizontal-stretch: 1;
                             }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            height: 32px;
+                            PillBtn { label: @tr("注册右键菜单"); primary: true; compact: true; clicked => { root.shell-menu-register(); } }
+                            PillBtn { label: @tr("移除右键菜单"); compact: true; clicked => { root.shell-menu-remove(); } }
                             Rectangle {}
                         }
                         Text {
-                            text: @tr("进入后停止界面刷新并回收可重建的缓存；内核、正在进行的传输与定时同步继续运行，重新打开窗口即恢复。");
+                            text: @tr("注册后，在资源管理器里右键任意文件或文件夹（支持多选）会出现「上传到远程（RCGUI）」，点它会弹出目标选择对话框并整批上传。只写入当前用户的注册表，不需要管理员权限；菜单文字按注册时的界面语言写入，切换语言后重新注册一次即可更新。");
                             font-size: 12px;
                             color: ThemeG.text-dim;
                             wrap: word-wrap;
-                            // Text 没有 enabled，关掉开关时压暗表示「当前不生效」
-                            opacity: MaintenanceG.lightweight-enabled ? 1 : 0.55;
                         }
                     }
-                }
+            }
             }
 
             // 内核（rclone 本体）：RCGUI 自己下载、自己启停，跟应用一起起落。
@@ -6545,6 +6604,7 @@ export component MainWindow inherits Window {
     callback files-copy-link(int);
     // 上传 / 排序 / 多选（会话 18）
     callback files-upload-pick();
+    callback files-upload-folder-pick();
     callback files-sort-by(string);
     callback files-multi-toggle();
     callback files-select-all();
@@ -6638,6 +6698,10 @@ export component MainWindow inherits Window {
     callback settings-save();
     callback pick-exe();
     callback options-save();
+    callback options-save-port();
+    // 资源管理器集成（右键上传）：注册 / 移除
+    callback shell-menu-register();
+    callback shell-menu-remove();
     callback conf-export();
     callback conf-import-preview();
     callback conf-import-apply();
@@ -6960,6 +7024,7 @@ export component MainWindow inherits Window {
                     move-root => { root.files-move-root(); }
                     move-confirm => { root.files-move-confirm(); }
                     upload-pick => { root.files-upload-pick(); }
+                    upload-folder-pick => { root.files-upload-folder-pick(); }
                     sort-by(k) => { root.files-sort-by(k); }
                     multi-toggle => { root.files-multi-toggle(); }
                     select-all => { root.files-select-all(); }
@@ -7044,6 +7109,9 @@ export component MainWindow inherits Window {
                     save => { root.settings-save(); }
                     pick-exe => { root.pick-exe(); }
                     options-save => { root.options-save(); }
+                    options-save-port => { root.options-save-port(); }
+                    shell-menu-register => { root.shell-menu-register(); }
+                    shell-menu-remove => { root.shell-menu-remove(); }
                     conf-export => { root.conf-export(); }
                     conf-import-preview => { root.conf-import-preview(); }
                     conf-import-apply => { root.conf-import-apply(); }
@@ -7398,6 +7466,141 @@ export component MainWindow inherits Window {
                     alignment: end;
                     PillBtn { label: @tr("取消"); clicked => { BrowseG.show = false; } }
                     PillBtn { label: @tr("确定"); primary: true; clicked => { root.browse-ok(); } }
+
+                }
+            }
+        }
+    }
+
+    // ---------------- 资源管理器右键上传（shell 集成） ----------------
+    // 待上传项来自 Explorer 的右键选择（不在本机列表里），确认回调读 Rust 侧暂存的路径会话。
+    // 放在根层级是因为打开时机在 Rust 侧（收到 IPC 请求时），而 PopupWindow 只能由
+    // Rust 可达的 public function 打开。目录浏览复用 LocalG 的 up-* 状态；远程由选择框给出。
+    public function open-ext-upload() {
+        extup.show();
+    }
+    callback ext-upload-confirm();
+    callback ext-upload-cancel();
+
+    extup := PopupWindow {
+        width: 460px;
+        height: Math.min(extupcard.preferred-height, root.height - 90px);
+        // Slint 会用内容 preferred 尺寸覆盖弹窗的 x/宽：固定靠左上，按钮永远在可视区内。
+        x: 24px;
+        y: 56px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        extupcard := Rectangle {
+            width: 460px;
+            background: ThemeG.panel;
+            border-radius: ThemeG.radius;
+            border-width: 1px;
+            border-color: ThemeG.border;
+            VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+                Text {
+                    text: @tr("把 {} 项上传到远程：", LocalG.up-count);
+                    font-size: 13px;
+                    color: ThemeG.text;
+                    overflow: elide;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    height: 30px;
+                    FieldLabel { text: @tr("远程"); width: 60px; vertical-alignment: center; }
+                    ComboBox {
+                        accessible-label: @tr("上传目标远程");
+                        enabled: !LocalG.up-busy;
+                        width: 300px;
+                        model: LocalG.up-remotes;
+                        current-index <=> LocalG.up-remote-idx;
+                        // 换了远程就从它的根重新列出子目录
+                        selected(t) => { root.local-upload-to-root(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    height: 30px;
+                    PillBtn { label: @tr("↑ 上级"); compact: true; disabled: LocalG.up-busy; clicked => { root.local-upload-to-up(); } }
+                    PillBtn { label: @tr("根目录"); compact: true; disabled: LocalG.up-busy; clicked => { root.local-upload-to-root(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                Rectangle {
+                    height: 30px;
+                    background: ThemeG.panel-2;
+                    border-radius: ThemeG.radius-s;
+                    border-width: 1px;
+                    border-color: ThemeG.border;
+                    clip: true;
+                    Text {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        height: parent.height;
+                        text: "/" + LocalG.up-path;
+                        font-size: 12px;
+                        color: ThemeG.text-dim;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                Rectangle {
+                    min-height: 140px;
+                    vertical-stretch: 1;
+                    background: ThemeG.panel-2;
+                    border-radius: ThemeG.radius-s;
+                    border-width: 1px;
+                    border-color: ThemeG.border;
+                    VerticalLayout {
+                        if LocalG.up-remotes.length == 0 : Text {
+                            text: @tr("没有可用的远程：未连接或没有配置任何远程");
+                            font-size: 12px;
+                            color: ThemeG.text-dim;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        if LocalG.up-remotes.length > 0 && LocalG.up-dirs.length == 0 : Text {
+                            text: LocalG.up-busy ? @tr("加载中…") : @tr("（没有子文件夹）");
+                            font-size: 12px;
+                            color: ThemeG.text-dim;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        if LocalG.up-remotes.length > 0 : ListView {
+                            for d[i] in LocalG.up-dirs : Rectangle {
+                                height: 30px;
+                                background: extupta.has-hover ? ThemeG.hover : transparent;
+                                extupta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.local-upload-to-enter(d.name); }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 8px;
+                                    MdlIcon { glyph: "\u{E8B7}"; font-size: 13px; color: ThemeG.accent; width: 16px; }
+                                    Text {
+                                        text: d.name;
+                                        font-size: 12px;
+                                        color: ThemeG.text;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle { horizontal-stretch: 1; }
+                    PillBtn { label: @tr("取消"); clicked => { extup.close(); root.ext-upload-cancel(); } }
+                    PillBtn {
+                        label: @tr("上传到此处");
+                        primary: true;
+                        disabled: LocalG.up-remotes.length == 0 || LocalG.up-busy;
+                        clicked => { extup.close(); root.ext-upload-confirm(); }
+                    }
                 }
             }
         }

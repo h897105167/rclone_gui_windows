@@ -147,6 +147,30 @@ pub struct CoreCfg {
     /// 照着这里的路径重新填进「程序路径」即可。
     #[serde(default)]
     pub kept_paths: Vec<String>,
+    /// 托管内核的 RC 端口。`0` = 每次启动自动挑一个空闲端口（默认，老配置没有
+    /// 这个字段）；非 0 = 固定用这个端口，被占用时报独立错误而不是悄悄换端口。
+    ///
+    /// 手改配置写进非法值（超范围、字符串）时按 0 处理：端口设置错了不应该
+    /// 连累整个配置文件加载失败、把用户的其他偏好一起丢掉。
+    #[serde(default, deserialize_with = "d_port_tolerant")]
+    pub port: u16,
+}
+
+/// 端口字段的宽容反序列化：数字 → 截到 u16 范围；字符串按数字解析；其余按 0。
+fn d_port_tolerant<'de, D>(deserializer: D) -> Result<u16, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde_json::Value as V;
+    let v = V::deserialize(deserializer)?;
+    Ok(match v {
+        V::Number(n) => n
+            .as_u64()
+            .map(|x| x.min(u16::MAX as u64) as u16)
+            .unwrap_or(0),
+        V::String(s) => s.trim().parse::<u16>().unwrap_or(0),
+        _ => 0,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +194,7 @@ impl Default for CoreCfg {
             flavor: String::new(),
             installed: None,
             kept_paths: Vec::new(),
+            port: 0,
         }
     }
 }

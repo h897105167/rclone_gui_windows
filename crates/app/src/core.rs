@@ -17,6 +17,7 @@
 //! 不会留下孤儿 rclone 占着端口和配置文件。
 
 use anyhow::{anyhow, bail, Context, Result};
+use std::num::NonZeroU16;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -256,6 +257,11 @@ pub struct StartSpec {
     pub log_file: PathBuf,
     /// 额外的 rclone 全局参数（例如 `--tpslimit`），放在 rcd 之前。
     pub extra_args: Vec<String>,
+    /// 固定 RC 端口。`None` = 启动时自动挑空闲端口（默认）。
+    ///
+    /// 指定端口是用户的明确选择：被占用时**报独立错误并保持失败**，
+    /// 不回退随机端口、不探测占用者也不去动它（AGENTS.md：端口冲突是它自己的错误）。
+    pub port: Option<NonZeroU16>,
 }
 
 /// 运行中的内核句柄。
@@ -356,7 +362,8 @@ impl Core {
         Self::default()
     }
 
-    /// 启动（若已在跑，先停旧的）。端口冲突自动重试。
+    /// 启动（若已在跑，先停旧的）。自动端口模式下端口冲突换一个重试（最多三次）；
+    /// 指定了固定端口（[`StartSpec::port`]）时单次尝试，被占用就报独立错误。
     pub fn start(&self, spec: &StartSpec) -> Result<()> {
         if !spec.exe.is_file() {
             let e = anyhow!(
@@ -370,6 +377,84 @@ impl Core {
         self.stop();
         if let Some(dir) = spec.log_file.parent() {
             let _ = std::fs::create_dir_all(dir);
+        }
+        // 固定端口（用户显式指定）：单次尝试，不做任何"换端口重试"。
+        // 预检 + 启动失败的每一步都保留自己的原因——端口冲突不是笼统的"启动失败"。
+        if let Some(port) = spec.port {
+            let p = port.get();
+            match std::net::TcpListener::bind(("127.0.0.1", p)) {
+                Ok(l) => drop(l),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    let msg = format!(
+                        "固定端口 {p} 已被其他程序占用（固定端口模式下不会自动换端口）：请换一个端口或清空它（0 = 自动）。日志：{}",
+                        spec.log_file.display()
+                    );
+                    *self.last_exit.lock().unwrap() = None;
+                    self.set_error(msg.clone());
+                    return Err(anyhow!(msg));
+                }
+                Err(e) => {
+                    let msg = format!(
+                        "无法绑定固定端口 {p}：{e}（端口可能落在系统保留段，如 Hyper-V 的动态端口范围）。日志：{}",
+                        spec.log_file.display()
+                    );
+                    *self.last_exit.lock().unwrap() = None;
+                    self.set_error(msg.clone());
+                    return Err(anyhow!(msg));
+                }
+            }
+            let user = random_secret(16);
+            let pass = random_secret(32);
+            return match spawn(
+                &spec.exe,
+                &spec.config,
+                &spec.log_file,
+                p,
+                &user,
+                &pass,
+                &spec.extra_args,
+            ) {
+                Ok(mut child) => {
+                    #[cfg(windows)]
+                    let job = JobHandle::assign(child.id());
+                    let pid = child.id();
+                    match wait_ready(p, Duration::from_secs(20)) {
+                        Ok(()) => {
+                            let running = Running {
+                                child,
+                                spec: spec.clone(),
+                                pid,
+                                port: p,
+                                user,
+                                pass,
+                                #[cfg(windows)]
+                                job,
+                            };
+                            *self.inner.lock().unwrap() = Some(running);
+                            *self.last_error.lock().unwrap() = None;
+                            *self.last_exit.lock().unwrap() = None;
+                            Ok(())
+                        }
+                        Err(e) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            let msg = format!(
+                                "内核未能在固定端口 {p} 上就绪（预检时端口空闲，启动期间可能被别的程序抢走，或内核启动即退出）：{e}。日志：{}",
+                                spec.log_file.display()
+                            );
+                            *self.last_exit.lock().unwrap() = None;
+                            self.set_error(msg.clone());
+                            Err(anyhow!(msg))
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("{}（日志：{}）", e, spec.log_file.display());
+                    *self.last_exit.lock().unwrap() = None;
+                    self.set_error(msg.clone());
+                    Err(anyhow!(msg))
+                }
+            };
         }
         let mut last: Option<anyhow::Error> = None;
         for attempt in 0..3 {

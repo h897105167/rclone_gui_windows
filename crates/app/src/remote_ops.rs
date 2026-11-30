@@ -419,9 +419,11 @@ pub async fn upload_paths(
 
     for (i, (abs, fname, rel)) in jobs.into_iter().enumerate() {
         // 授权只对这一栏、这一次有效。授权失败（文件刚被删、不是普通文件）
-        // 就当这一个失败，不动别的。栏位名带上序号：同一个文件夹里两层的同名文件
-        // 否则会共用一格授权。
-        let key = format!("remote-{i}-{fname}");
+        // 就当这一个失败，不动别的。栏位名只带序号——插件 crate 的表单字段名
+        // 校验只允许 ASCII 字母数字和 `._-`，文件名里的中文会让 grant 直接报
+        // UPLOAD_BAD_PARAM（实测：`remote-0-新建 文本文档.txt` 被拒）。序号本身
+        // 就保证同一文件夹内两层同名文件不会共用一格授权。
+        let key = format!("remote-{i}");
         if let Err(e) = plugin_host::upload::grant(&plugin, &key, &abs) {
             up.failed.push(format!("{}: {e}", fname));
             continue;
@@ -600,7 +602,7 @@ pub async fn upload_file_owned(
 ///
 /// 第三个字段是「相对这次上传根目录的子目录」：拖进来一个文件夹时，里面的层级
 /// 要照原样落到远端，否则三层目录的文件全被摊进同一层，重名的还会互相顶掉。
-fn expand(paths: &[std::path::PathBuf]) -> Vec<(std::path::PathBuf, String, String)> {
+pub(crate) fn expand(paths: &[std::path::PathBuf]) -> Vec<(std::path::PathBuf, String, String)> {
     let mut out = Vec::new();
     for p in paths {
         if p.is_dir() {
@@ -648,7 +650,7 @@ fn walk(
 }
 
 /// 拼远端目录。空串表示「就在根目录下」，不要拼出一个多余的 `/`。
-fn join_dir(dir: &str, rel: &str) -> String {
+pub(crate) fn join_dir(dir: &str, rel: &str) -> String {
     let dir = dir.trim().trim_matches('/');
     let rel = rel.trim().trim_matches('/');
     match (dir.is_empty(), rel.is_empty()) {

@@ -1419,3 +1419,93 @@ msgstr "Back"
 
 msgid "前进"
 msgstr "Forward"
+
+msgid "上传文件夹"
+msgstr "Upload folders"
+
+msgid "上传文件夹到此处…"
+msgstr "Upload folders here…"
+
+msgid "把 {} 项上传到远程："
+msgstr "Upload {} items to remote:"
+
+msgid "上传目标远程"
+msgstr "Target remote"
+
+msgid "没有可用的远程：未连接或没有配置任何远程"
+msgstr "No remotes available: not connected or no remotes configured"
+
+msgid "内核 RC 端口（下次启动内核生效）"
+msgstr "Core RC port (takes effect on next core start)"
+
+msgid "端口"
+msgstr "Port"
+
+msgid "内核 RC 端口"
+msgstr "Core RC port"
+
+msgid "保存端口"
+msgstr "Save port"
+
+msgid "留空或 0 = 每次启动自动挑一个空闲端口（默认）。填固定端口后，每次启动内核都使用它；端口被其他程序占用时内核不会启动，也不会自动换端口。只对托管内核有效；外部端点的地址由它自己的设置决定。"
+msgstr "Leave empty or 0 = pick a free port automatically at every start (default). With a fixed port, every core start uses it; if the port is taken, the core will not start and will not silently switch ports. Only applies to the managed core; for an external endpoint the address is decided by its own settings."
+
+msgid "资源管理器集成（右键上传）"
+msgstr "Explorer integration (right-click upload)"
+
+msgid "注册右键菜单"
+msgstr "Register context menu"
+
+msgid "移除右键菜单"
+msgstr "Remove context menu"
+
+msgid "注册后，在资源管理器里右键任意文件或文件夹（支持多选）会出现「上传到远程（RCGUI）」，点它会弹出目标选择对话框并整批上传。只写入当前用户的注册表，不需要管理员权限；菜单文字按注册时的界面语言写入，切换语言后重新注册一次即可更新。"
+msgstr "Once registered, right-clicking any file or folder (multi-select supported) in Explorer shows “Upload to remote (RCGUI)”; clicking it opens the target picker and uploads the whole selection. Only the current user's registry is written, no administrator rights needed. The menu text is written in the UI language at registration time; re-register after switching languages to update it."
+
+msgid "选择要上传的文件夹"
+msgstr "Choose folders to upload"
+
+msgid "无法确定名称（根目录没有文件名）"
+msgstr "cannot determine a name (a drive root has no file name)"
+
+msgid "（{} 个空文件因后端哈希口径不同跳过了哈希校验）"
+msgstr "({} empty files skipped the hash check because the backend reports hashes differently)"
+
+msgid "（空文件：后端哈希口径不同，跳过了哈希校验）"
+msgstr "(empty file: hash check skipped due to backend hash mismatch)"
+
+msgid "端口必须是 1-65535 的数字；留空或 0 表示自动选择"
+msgstr "Port must be a number from 1 to 65535; leave empty or 0 for automatic selection"
+
+msgid "端口已保存：正在运行的内核不受影响，下次启动内核时生效"
+msgstr "Port saved: the running core is not affected; it takes effect the next time the core starts"
+
+msgid "端口已保存"
+msgstr "Port saved"
+
+msgid "右键菜单已注册（资源管理器无需重启即可生效）"
+msgstr "Context menu registered (Explorer picks it up without a restart)"
+
+msgid "右键菜单已移除"
+msgstr "Context menu removed"
+
+msgid "注册失败: {}"
+msgstr "Registration failed: {}"
+
+msgid "移除失败: {}"
+msgstr "Removal failed: {}"
+
+msgid "上传到远程（RCGUI）"
+msgstr "Upload to remote (RCGUI)"
+
+msgid "未注册"
+msgstr "Not registered"
+
+msgid "已注册（指向本程序）"
+msgstr "Registered (points to this program)"
+
+msgid "已注册，但指向别的位置：{}（移动目录后请重新注册）"
+msgstr "Registered, but points to another location: {} (re-register after moving the folder)"
+
+msgid "注册表项存在但不完整，建议移除后重新注册"
+msgstr "The registry entry exists but is incomplete; remove it and register again"

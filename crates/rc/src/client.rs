@@ -427,15 +427,35 @@ impl RcClient {
         dst_fs: &str,
         dst_remote: &str,
     ) -> RcResult<()> {
-        self.call_fallback(
-            &["operations/copyfile", "operations/copy"],
-            &json!({
-                "srcFs": src_fs, "srcRemote": src_remote,
-                "dstFs": dst_fs, "dstRemote": dst_remote,
-            }),
-        )
-        .await
-        .map(drop)
+        self.copyfile_verifying(src_fs, src_remote, dst_fs, dst_remote, true)
+            .await
+    }
+
+    /// 复制文件并允许关闭哈希校验。
+    ///
+    /// `verify = false` 时在请求里带 `_config: {"IgnoreChecksum": true}`：
+    /// 这是 rclone RC 的**本次调用配置**（等价于 `--ignore-checksum`），不改变内核
+    /// 的全局选项。唯一已知的使用场景是「上传已完成、事后校验不一致」的边界
+    /// ——比如 teldrive 后端对 0 字节文件返回的哈希与本机现算的树哈希口径不同；
+    /// 是否豁免由调用层判断，传输层不根据错误文本自行决定关校验。
+    pub async fn copyfile_verifying(
+        &self,
+        src_fs: &str,
+        src_remote: &str,
+        dst_fs: &str,
+        dst_remote: &str,
+        verify: bool,
+    ) -> RcResult<()> {
+        let mut params = json!({
+            "srcFs": src_fs, "srcRemote": src_remote,
+            "dstFs": dst_fs, "dstRemote": dst_remote,
+        });
+        if !verify {
+            params["_config"] = json!({ "IgnoreChecksum": true });
+        }
+        self.call_fallback(&["operations/copyfile", "operations/copy"], &params)
+            .await
+            .map(drop)
     }
 
     /// 移动/重命名文件（v1.75: movefile；旧版: moveto）

@@ -33,6 +33,7 @@ mod remote_types;
 #[cfg(test)]
 mod source_scan;
 mod state;
+mod shell_menu;
 mod store;
 mod sync_tasks;
 mod sync_watch;
@@ -97,6 +98,21 @@ slint::include_modules!();
 enum Cmd {
     RefreshDashboard,
     FilesInit,
+    /// 资源管理器右键上传：把 shell 送来的路径暂存为一次上传会话并打开
+    /// 目标选择对话框。后到的请求整体替换前一批（见 SHELL_UPLOAD 注释）。
+    ShellUpload {
+        paths: Vec<PathBuf>,
+    },
+    /// 资源管理器右键上传：用户在对话框里确认了目标（remote + dest）
+    ShellUploadTo {
+        remote: String,
+        dest: String,
+    },
+    /// 资源管理器右键上传：用户取消/关闭了对话框，会话作废
+    ShellUploadCancel,
+    /// 注册 / 移除资源管理器右键菜单
+    ShellMenuRegister,
+    ShellMenuRemove,
     /// 文件页刷新（seq: UI 请求序号，-1 表示总是应用结果）
     FilesRefresh {
         seq: i32,
@@ -313,6 +329,8 @@ enum Cmd {
     },
     OptionsLoad,
     OptionsSave,
+    /// 保存托管内核的固定 RC 端口（下次启动内核生效）
+    OptionsPortSave,
     PluginsRescan,
     PluginToggle {
         idx: i32,
@@ -3493,6 +3511,243 @@ async fn remote_delete_into(
     false
 }
 
+/// 单文件上传复制 + 「0 字节文件哈希口径不一致」的豁免重传。
+///
+/// teldrive 这类用 BLAKE3 树哈希做校验的后端，对 0 字节文件返回的哈希与本机
+/// 现算的树哈希口径不同：上传其实已经完成，rclone 事后校验报
+/// `corrupted on transfer: teldrive hashes differ src(…) vs dst(…)`。
+/// 只有三个条件同时成立才豁免一次：错误明确是 teldrive 哈希不一致、源是本机
+/// 普通文件、重传前再确认仍为 0 字节。目录不做整体豁免——那会把同一目录里
+/// 非空文件的校验也一起关掉（sync/copy 保持带校验，失败原样上报）。
+///
+/// 返回 `Ok(true)` 表示本次走了豁免重传（调用方在汇总提示里注明）。
+async fn copy_file_upload(
+    client: &rcgui_rc::RcClient,
+    src_fs: &str,
+    src_remote: &str,
+    dst_fs: &str,
+    dst_remote: &str,
+    src_path: &Path,
+) -> Result<bool, String> {
+    match client.copyfile(src_fs, src_remote, dst_fs, dst_remote).await {
+        Ok(()) => Ok(false),
+        Err(e) => {
+            let msg = e.to_string();
+            let empty_local_file = std::fs::metadata(src_path)
+                .map(|m| m.is_file() && m.len() == 0)
+                .unwrap_or(false);
+            let is_teldrive_empty =
+                msg.contains("corrupted on transfer") && msg.contains("teldrive") && empty_local_file;
+            if !is_teldrive_empty {
+                return Err(msg);
+            }
+            // 重传前再核对一次大小：文件在这期间被写入了内容就恢复正常校验路径，
+            // 绝不把非空文件放在无校验通道上。
+            if !std::fs::metadata(src_path)
+                .map(|m| m.len() == 0)
+                .unwrap_or(false)
+            {
+                return Err(msg);
+            }
+            logging::event(
+                "warn",
+                "upload",
+                &format!(
+                    "teldrive 空文件哈希不一致，跳过校验重传：{}",
+                    src_path.display()
+                ),
+            );
+            client
+                .copyfile_verifying(src_fs, src_remote, dst_fs, dst_remote, false)
+                .await
+                .map(|()| true)
+                .map_err(|e2| format!("{msg}；重传（跳过校验）仍失败：{e2}"))
+        }
+    }
+}
+
+/// sync/copy 失败后的「0 字节文件」定向补救。
+///
+/// teldrive 这类后端：sync/copy 会把目录结构与全部非空文件传完，只有 0 字节
+/// 文件在事后哈希校验被卡掉（rclone 还会把失败副本删掉，见 rclone.log 的
+/// `Removing failed copy`）。这里只把空文件逐个用 `copyfile_verifying(false)`
+/// 补传——**非空文件的哈希校验不受影响**（目录级整体关校验被明确否决）。
+/// 目录结构由 sync/copy 的建目录阶段先建好；个别缺失会在失败清单里逐条报告。
+///
+/// 返回 (补传成功数, 失败清单)；清单非空时调用方保持整体失败。
+async fn rescue_dir_empty_files(
+    client: &rcgui_rc::RcClient,
+    remote: &str,
+    dest_dir: &str,
+    local_dir: &Path,
+) -> (usize, Vec<String>) {
+    let jobs = remote_ops::expand(&[local_dir.to_path_buf()]);
+    let mut ok = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    for (abs, fname, rel) in jobs {
+        // 只补 0 字节普通文件；非空文件 sync/copy 已经传完，再传只会撞重名
+        let Ok(meta) = std::fs::metadata(&abs) else { continue };
+        if !meta.is_file() || meta.len() != 0 {
+            continue;
+        }
+        // rel 可能带子目录：目标 fs 拼上父目录（目录已由 sync/copy 建好）
+        let parent_rel = Path::new(&rel)
+            .parent()
+            .and_then(|p| p.to_str())
+            .filter(|s| !s.is_empty());
+        let dst_fs = match parent_rel {
+            Some(sub) => format!("{remote}:{}", remote_ops::join_dir(dest_dir, sub)),
+            None => format!("{remote}:{dest_dir}"),
+        };
+        let src_fs = local_fs(abs.parent().unwrap_or(Path::new(".")));
+        match client
+            .copyfile_verifying(&src_fs, &fname, &dst_fs, &fname, false)
+            .await
+        {
+            Ok(()) => {
+                ok += 1;
+                logging::event(
+                    "warn",
+                    "upload",
+                    &format!("teldrive 空文件跳过校验补传成功：{}", abs.display()),
+                );
+            }
+            Err(e) => failed.push(format!("{rel}: {e}")),
+        }
+    }
+    (ok, failed)
+}
+
+/// 原生远程的批量上传：同名自动改名、目录走 sync/copy 递归、单文件带
+/// 「0 字节 × teldrive」哈希豁免（见 [`copy_file_upload`]）。
+///
+/// 文件页「上传文件/文件夹/拖拽」与资源管理器右键上传共用这一条路径：
+/// 调用方已经确认远程归属（插件/孤儿远程在各自分支处理，不会到这里）。
+async fn native_upload_paths(
+    ctx: &Arc<Ctx>,
+    ui: &Weak<MainWindow>,
+    remote: &str,
+    path: &str,
+    paths: &[PathBuf],
+) -> bool {
+    let client = ctx.rc.client().await;
+    let fs = format!("{remote}:");
+    // 目标目录的 fs 直接写成 "remote:path"（path 为空就是远程根）
+    let dst_fs = format!("{remote}:{path}");
+    let entries = client.list(&fs, path, None).await.unwrap_or_default();
+    let mut existing: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+    let total = paths.len();
+    let mut ok = 0usize;
+    let mut renamed = 0usize;
+    // 走了「0 字节 × teldrive」豁免重传的文件数：要在汇总提示里注明
+    let mut checksum_skips = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_busy(true));
+    for p in paths {
+        let base = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if base.is_empty() {
+            // 驱动器根目录（C:\、\\server\share）没有名字，没法落到远端
+            // 某个目录名下。静默跳过会让用户以为传成功了，明确记失败。
+            failed.push(format!(
+                "{}: {}",
+                p.display(),
+                rcgui_i18n::t("无法确定名称（根目录没有文件名）")
+            ));
+            continue;
+        }
+        let cand = unique_file_name(&base, &existing);
+        if cand != base {
+            renamed += 1;
+        }
+        existing.push(cand.clone());
+        let src_fs = local_fs(p.parent().unwrap_or(Path::new(".")));
+        // 本机拖进来/选中的可能是文件夹：copyfile 只收单个文件，传目录必失败，
+        // 所以目录走 sync/copy 递归复制（拖一个文件夹上去 = 整个文件夹）。
+        // sync/* 没有 srcRemote/dstRemote，目标路径要直接拼进 fs 串。
+        let res = if p.is_dir() {
+            let dir_dst = format!("{remote}:{}", join_path(path, &cand));
+            match client.sync_copy(&local_fs(p), &dir_dst, true).await {
+                Ok(()) => Ok(0usize),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("corrupted on transfer") && msg.contains("teldrive") {
+                        // 目录里混着空文件：非空文件已传完，只把空文件单独补传
+                        let (ok_n, fails) =
+                            rescue_dir_empty_files(&client, remote, &join_path(path, &cand), p)
+                                .await;
+                        if fails.is_empty() {
+                            Ok(ok_n)
+                        } else {
+                            Err(format!("{msg}；{}", fails.join("；")))
+                        }
+                    } else {
+                        Err(msg)
+                    }
+                }
+            }
+        } else {
+            // 单文件复制带「0 字节 × teldrive」豁免：见 copy_file_upload
+            copy_file_upload(&client, &src_fs, &base, &dst_fs, &cand, p)
+                .await
+                .map(|skipped| skipped as usize)
+        };
+        match res {
+            Ok(skips) => {
+                ok += 1;
+                checksum_skips += skips;
+            }
+            Err(e) => failed.push(format!("{base}: {e}")),
+        }
+    }
+    let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_busy(false));
+    if ok > 0 {
+        let _ = Box::pin(handle_cmd(ctx, ui, Cmd::FilesRefresh { seq: -1 })).await;
+    }
+    let where_ = if path.is_empty() {
+        "/".to_string()
+    } else {
+        path.to_string()
+    };
+    if failed.is_empty() {
+        let mut extra = String::new();
+        if renamed > 0 {
+            extra = rcgui_i18n::f("（{} 个同名文件已自动改名）", &[&(renamed)]);
+        }
+        if checksum_skips > 0 {
+            // 后端对空文件返回的哈希口径不同，重传时跳过了校验。
+            // 必须让用户知道这件事，而不是悄悄混进「已上传」里。
+            if !extra.is_empty() {
+                extra.push('；');
+            }
+            extra.push_str(&rcgui_i18n::f(
+                "（{} 个空文件因后端哈希口径不同跳过了哈希校验）",
+                &[&(checksum_skips)],
+            ));
+        }
+        toast(
+            ui,
+            1,
+            rcgui_i18n::f(
+                "已上传 {}/{} 项到 {}{}",
+                &[&(ok), &(total), &(where_), &(extra)],
+            ),
+        );
+    } else {
+        toast(
+            ui,
+            2,
+            rcgui_i18n::f(
+                "上传完成 {}/{}，失败 {}：{}",
+                &[&(ok), &(total), &(failed.len()), &(failed.join("；"))],
+            ),
+        );
+    }
+    false
+}
+
 /// 往插件管的远程上传：目录展开、逐文件授权与分派都在 `remote_ops` 里。
 ///
 /// 这里只管忙态、刷新列表、以及「单个文件传成功就把直链放进剪贴板」——
@@ -3649,14 +3904,46 @@ fn main() {
     if args.len() > 1 {
         attach_parent_console();
     }
-    if let Some(code) = cli::run() {
-        std::process::exit(code);
+    // 资源管理器右键上传：`rcgui.exe --upload -- 路径…`。必须在 cli::run 之前
+    // 拦下——cli 会把不认识的参数当用法错误退出。Explorer 只会拼这一种命令行，
+    // 所以「第一个参数是 --upload」就整条按 shell 上传处理，不进诊断命令。
+    let is_shell_upload = args.len() > 1 && args[1] == shell_menu::UPLOAD_FLAG;
+    let shell_paths: Vec<PathBuf> = if is_shell_upload {
+        let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+        let paths = parse_shell_upload_args(&raw);
+        if paths.is_empty() {
+            // `--upload` 后面没有路径：不当成 shell 请求，也不进界面，
+            // 直接按用法错误退出（命令行契约保持诚实）。
+            eprintln!("用法：{} --upload -- <路径…>", args.first().map(String::as_str).unwrap_or("rcgui"));
+            std::process::exit(cli::EXIT_USAGE);
+        }
+        paths
+    } else {
+        Vec::new()
+    };
+    // shell 上传命令行不进 cli::run：parse_args 会把 --upload 当未知参数退出。
+    // --upload 必须是第一个参数（Explorer 只拼这一种命令行）；出现在别处仍由
+    // cli 按未知参数报错，命令行契约不变。
+    if !is_shell_upload {
+        if let Some(code) = cli::run() {
+            std::process::exit(code);
+        }
     }
 
-    // 单实例：命名互斥量；重复启动时通过本地端口通知已有实例弹出窗口
+    // 单实例：命名互斥量；重复启动时通过本地端口通知已有实例弹出窗口。
+    // 带 --upload 时第二实例把路径交给常驻实例（它会弹出目标选择对话框）。
     if !acquire_single_instance() {
-        notify_show();
+        if is_shell_upload {
+            notify_shell_upload(&shell_paths);
+        } else {
+            notify_show();
+        }
         return;
+    }
+    // 本实例就是被 Explorer 拉起的那个（或用户手动 --upload）：路径先落进会话
+    // 暂存，backend_main 的启动流程结束后取走并打开目标选择对话框。
+    if is_shell_upload {
+        shell_upload_store(shell_paths);
     }
 
     // 让任务栏把本进程当成一个独立的 App 身份。
@@ -4225,6 +4512,83 @@ fn ipc_port() -> u16 {
     52800 + (v % 2000)
 }
 
+// ---------------- 资源管理器右键上传（shell 集成） ----------------
+//
+// Explorer 的调用分布随系统版本而异：MultiSelectModel=Player 下可能一次带全部
+// 选中项，也可能逐项启动进程。所以接收端不假设"一次=一批"，而是把每次送来的
+// 路径暂存为一个**上传会话**，只保留最近一次请求——旧请求在用户还没确认时就
+// 被新请求整体替换，取消/超时也不会残留旧路径。确认对话框读走这批路径后清空。
+
+/// 一次 shell 上传会话的待上传路径。
+static SHELL_UPLOAD: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// shell 单次请求携带路径数的上限（Explorer 的 Player 模型本身限制 100 项）。
+const SHELL_UPLOAD_MAX_PATHS: usize = 1000;
+
+fn shell_upload_store(paths: Vec<PathBuf>) {
+    if let Ok(mut g) = SHELL_UPLOAD.lock() {
+        *g = paths;
+    }
+}
+
+/// 取走会话（确认时调用；取走即清空，取消也是清空）。
+fn shell_upload_take() -> Vec<PathBuf> {
+    SHELL_UPLOAD.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+}
+
+/// 把右键菜单的当前注册状态写进设置页。
+async fn set_shell_menu_status(ui: &Weak<MainWindow>) {
+    let text = shell_menu::status_text();
+    let _ = ui.upgrade_in_event_loop(move |ui| {
+        ui.global::<SettingsG>().set_shell_menu_status(text.into());
+    });
+}
+
+/// 解析 `--upload` 之后的命令行参数：`--` 分隔符跳过，其余全部当路径。
+///
+/// Explorer 拼的命令行是 `<exe> --upload -- "%1"`（%1 可能是第一条选中项，
+/// 其余项由系统追加为额外参数）；逐项启动时就是 `<exe> --upload -- 路径`。
+/// 不校验路径存在性：不存在的路径在上传阶段会得到该条自己的失败原因。
+fn parse_shell_upload_args(rest: &[std::ffi::OsString]) -> Vec<PathBuf> {
+    rest.iter()
+        .filter(|a| a.as_os_str() != "--")
+        .map(PathBuf::from)
+        .take(SHELL_UPLOAD_MAX_PATHS)
+        .collect()
+}
+
+/// 第二实例：把待上传路径交给常驻实例。
+///
+/// 连接失败会做有界重试：常驻实例虽然握着互斥量，但它的 IPC 监听要等
+/// tokio 运行时起来才就绪，冷启动窗口内直接连会落空。全部重试失败时退回
+/// 旧的 `notify_show()`（只弹窗，不上传）——宁可让用户手动传，也不能丢进程。
+fn notify_shell_upload(paths: &[PathBuf]) {
+    let payload = serde_json::json!({
+        "v": 1,
+        "scope": config::data_dir_scope(),
+        "cmd": "upload",
+        "paths": paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+    })
+    .to_string();
+    let payload = format!("{payload}\n").into_bytes();
+    for _ in 0..10 {
+        let addr: std::net::SocketAddr = ([127, 0, 0, 1], ipc_port()).into();
+        if let Ok(mut s) =
+            std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500))
+        {
+            use std::io::{Read as _, Write as _};
+            if s.write_all(&payload).is_ok() && s.flush().is_ok() {
+                let mut ack = [0u8; 2];
+                if s.read(&mut ack).map(|n| n >= 2 && &ack[..2] == b"ok").unwrap_or(false) {
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    notify_show();
+}
+
 /// 单实例互斥量句柄。
 ///
 /// 必须保存下来：用户切换「以管理员身份运行」时本进程要先释放互斥量，
@@ -4428,6 +4792,83 @@ fn notify_show() {
         use std::io::Write as _;
         let _ = s.write_all(b"show");
     }
+}
+
+/// 处理一条 IPC 连接。
+///
+/// 两种请求：
+/// - 旧协议 `"show"`（无换行）：只弹窗，保持兼容；
+/// - 新协议一行 JSON（`\n` 结尾）：`{"v":1,"scope":"…","cmd":"upload","paths":[…]}`
+///   ——scope 必须与本实例的数据目录一致（端口是 scope 哈希出来的，2000 个槽位
+///   可能撞车，"端口能连"不等于"就是目标实例"），通过后回 `ok\n` 并转成
+///   [`Cmd::ShellUpload`]。
+///
+/// 读取上限 64 KiB / 5 秒：路径列表再大也不该走这条通道，卡死或恶意客户端
+/// 最多浪费一个独立任务，不会拖住接收循环。回执在读完后、派发前发出：
+/// 发送方拿到 `ok` 就可以放心退出，上传动作由本实例异步继续。
+async fn handle_ipc_conn(
+    mut sock: tokio::net::TcpStream,
+    ctx: Arc<Ctx>,
+    ui: Weak<MainWindow>,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    const MAX_FRAME: usize = 64 * 1024;
+    let read = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.iter().any(|&b| b == b'\n') || buf.len() > MAX_FRAME {
+                break;
+            }
+        }
+        Ok::<Vec<u8>, std::io::Error>(buf)
+    })
+    .await;
+    let buf = match read {
+        Ok(Ok(buf)) => buf,
+        _ => return,
+    };
+    let text = String::from_utf8_lossy(&buf);
+    let line = text.lines().next().unwrap_or("").trim();
+    if line == "show" {
+        // 走同一个「显示并置前」入口：它会记账 WINDOW_SHOWN、取消最小化、
+        // 并在窗口刚重建时补一次置前。
+        let _ = ui.upgrade_in_event_loop(|ui| {
+            show_main_window(&ui);
+        });
+        return;
+    }
+    let req: serde_json::Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    // scope 不匹配 = 对端连的是别的数据目录实例（或撞了端口），不能替它上传
+    if req.get("scope").and_then(|v| v.as_str()) != Some(config::data_dir_scope().as_str()) {
+        let _ = sock.write_all(b"err\n").await;
+        return;
+    }
+    let paths: Vec<PathBuf> = req
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| p.as_str())
+                .take(SHELL_UPLOAD_MAX_PATHS)
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if paths.is_empty() {
+        let _ = sock.write_all(b"err\n").await;
+        return;
+    }
+    let _ = sock.write_all(b"ok\n").await;
+    let _ = handle_cmd(&ctx, &ui, Cmd::ShellUpload { paths }).await;
 }
 
 // ---------------- 连接与握手（阶段 3） ----------------
@@ -4946,6 +5387,30 @@ async fn backend_main(ctx: Arc<Ctx>, ui: Weak<MainWindow>, rx: &mut mpsc::Unboun
 
     // 0.5) 托管内核：random 端口 + random 凭据，只活在本进程里。
     //      失败不拦启动：维护页会写明原因，值守循环会接着重试。
+    //
+    //      但在它之前，单实例 IPC 监听必须先就绪：第二实例握手互斥量成功后
+    //      马上就会来送右键上传的路径，若监听晚了，冷启动窗口里的请求会全部
+    //      落空（发送方只有约 5 秒的重试窗口）。每个连接独立 spawn，慢或恶意
+    //      的客户端拖不住接收循环。
+    {
+        let ui = ui.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let port = ipc_port();
+            if let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                loop {
+                    match listener.accept().await {
+                        Ok((sock, _)) => {
+                            let ui = ui.clone();
+                            let ctx = ctx.clone();
+                            tokio::spawn(handle_ipc_conn(sock, ctx, ui));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+    }
     if let Some(note) = maintenance::start_managed_core(&ctx).await {
         toast(&ui, 1, note);
     }
@@ -5044,6 +5509,9 @@ async fn backend_main(ctx: Arc<Ctx>, ui: Weak<MainWindow>, rx: &mut mpsc::Unboun
     if ready {
         let ctx2 = ctx.clone();
         let ui2 = ui.clone();
+        // 资源管理器右键上传的冷启动请求（main() 已暂存进会话）：放在启动流程
+        // 之后取走分发，远程列表已经就绪，对话框一打开就能浏览目录。
+        let shell_for_start = shell_upload_take();
         std::thread::spawn(move || {
             if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -5052,9 +5520,24 @@ async fn backend_main(ctx: Arc<Ctx>, ui: Weak<MainWindow>, rx: &mut mpsc::Unboun
                 rt.block_on(async move {
                     startup_flow(&ctx2, &ui2).await;
                     persist::replay(&ctx2, &ui2).await;
+                    if !shell_for_start.is_empty() {
+                        let _ =
+                            handle_cmd(&ctx2, &ui2, Cmd::ShellUpload { paths: shell_for_start })
+                                .await;
+                    }
                 });
             }
         });
+    } else {
+        let paths = shell_upload_take();
+        // 没连上也要把会话开起来：对话框列出远程失败时用户能看到明确原因
+        if !paths.is_empty() {
+            let ctx2 = ctx.clone();
+            let ui2 = ui.clone();
+            tokio::spawn(async move {
+                let _ = handle_cmd(&ctx2, &ui2, Cmd::ShellUpload { paths }).await;
+            });
+        }
     }
 
     // 2) 内嵌 HTTP
@@ -5067,29 +5550,6 @@ async fn backend_main(ctx: Arc<Ctx>, ui: Weak<MainWindow>, rx: &mut mpsc::Unboun
     let http_cfg = ctx.cfg.lock().unwrap().http.clone();
     if http_cfg.enabled {
         spawn_http(&ctx, http_cfg.port, ui.clone()).await;
-    }
-
-    // 3) 单实例 IPC（收到 show → 显示窗口）
-    {
-        let ui = ui.clone();
-        tokio::spawn(async move {
-            let port = ipc_port();
-            if let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
-                loop {
-                    if let Ok((mut sock, _)) = listener.accept().await {
-                        use tokio::io::AsyncReadExt as _;
-                        let mut buf = [0u8; 16];
-                        if sock.read(&mut buf).await.is_ok() {
-                            // 走同一个「显示并置前」入口：它会记账 WINDOW_SHOWN、
-                            // 取消最小化、并在窗口刚重建时补一次置前。
-                            let _ = ui.upgrade_in_event_loop(|ui| {
-                                show_main_window(&ui);
-                            });
-                        }
-                    }
-                }
-            }
-        });
     }
 
     // 4) 轮询 + 命令循环
@@ -6889,77 +7349,116 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                     return false;
                 }
             }
-            let client = ctx.rc.client().await;
-            let fs = format!("{remote}:");
-            // 目标目录的 fs 直接写成 "remote:path"（path 为空就是远程根）
-            let dst_fs = format!("{remote}:{path}");
-            let entries = client.list(&fs, &path, None).await.unwrap_or_default();
-            let mut existing: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
-            let total = paths.len();
-            let mut ok = 0usize;
-            let mut renamed = 0usize;
-            let mut failed: Vec<String> = Vec::new();
-            let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_busy(true));
-            for p in &paths {
-                let base = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                if base.is_empty() {
-                    continue;
+            // 原生远程的整批上传（含同名改名、目录递归、teldrive 空文件豁免）
+            // 在 native_upload_paths 里，FilesUpload 与右键上传共用。
+            Box::pin(native_upload_paths(ctx, ui, &remote, &path, &paths)).await
+        }
+        Cmd::ShellUpload { paths } => {
+            // 资源管理器右键上传：暂存为当前会话并打开目标选择对话框。
+            // 后到的请求整体替换前一批——Explorer 可能逐项启动进程送路径，
+            // 但同一时刻只处理最近一次选择，取消/超时也不会残留旧路径。
+            shell_upload_store(paths);
+            let n = SHELL_UPLOAD.lock().map(|g| g.len()).unwrap_or(0) as i32;
+            let _ = ui.upgrade_in_event_loop(move |ui| {
+                show_main_window(&ui);
+                let g = ui.global::<LocalG>();
+                g.set_up_external(true);
+                g.set_up_count(n);
+                g.set_up_dirs(ModelRc::from(Rc::new(VecModel::from(
+                    Vec::<MoveDir>::new(),
+                ))));
+                g.set_up_path("".into());
+                g.set_up_busy(true);
+                g.set_up_seq(g.get_up_seq() + 1);
+                // 远程清单从 RemotesG 拷一份进会话：文件页可能还没打开过，
+                // FilesG.remotes 那时是空的，对话框会误报「没有可用的远程」。
+                let src = ui.global::<RemotesG>().get_rows();
+                let list: Vec<slint::SharedString> = (0..src.row_count())
+                    .filter_map(|i| src.row_data(i))
+                    .map(|r| r.name)
+                    .collect();
+                // 预选文件页当前远程；列表为空就保持 0（对话框会显示「没有可用的远程」）
+                let cur = files_pos(&ui).0;
+                let mut idx: i32 = 0;
+                for (i, name) in list.iter().enumerate() {
+                    if name.as_str() == cur {
+                        idx = i as i32;
+                        break;
+                    }
                 }
-                let cand = unique_file_name(&base, &existing);
-                if cand != base {
-                    renamed += 1;
+                g.set_up_remote_idx(idx);
+                g.set_up_remotes(ModelRc::from(Rc::new(VecModel::from(list))));
+                // 打开目标选择对话框（根层级 public function，Rust 侧可达）
+                let _ = ui.invoke_open_ext_upload();
+            });
+            // 从所选远程的根目录列出子目录（seq 已推进，迟到结果按 seq 丢弃）
+            let seq = read_ui(ui, |ui| ui.global::<LocalG>().get_up_seq()).await.unwrap_or(1);
+            let _ =
+                Box::pin(handle_cmd(ctx, ui, Cmd::LocalUploadToList { path: String::new(), seq }))
+                    .await;
+            false
+        }
+        Cmd::ShellUploadTo { remote, dest } => {
+            // 右键上传确认：把会话里的路径整批交出去，会话用完即清。
+            let paths = shell_upload_take();
+            let _ = ui.upgrade_in_event_loop(|ui| ui.global::<LocalG>().set_up_external(false));
+            if paths.is_empty() {
+                return false;
+            }
+            if remote.is_empty() {
+                toast(ui, 2, rcgui_i18n::t("请先选择远程仓库"));
+                return false;
+            }
+            // 归属判断与 FilesUpload 同一条规则：插件认领的走插件通道，
+            // 孤儿远程不能当普通 DAV 写入。
+            match remote_ops::owner_of(&ctx, &remote).await {
+                Ok(remote_ops::Owner::Plugin { .. }) => {
+                    return Box::pin(remote_upload_into(
+                        ctx.clone(),
+                        ui.clone(),
+                        &remote,
+                        paths,
+                        &dest,
+                    ))
+                    .await;
                 }
-                existing.push(cand.clone());
-                let src_fs = local_fs(p.parent().unwrap_or(Path::new(".")));
-                // 本机拖进来/选中的可能是文件夹：copyfile 只收单个文件，传目录必失败，
-                // 所以目录走 sync/copy 递归复制（拖一个文件夹上去 = 整个文件夹）。
-                // sync/* 没有 srcRemote/dstRemote，目标路径要直接拼进 fs 串。
-                let res = if p.is_dir() {
-                    let dir_dst = format!("{remote}:{}", join_path(&path, &cand));
-                    client.sync_copy(&local_fs(p), &dir_dst, true).await
-                } else {
-                    client.copyfile(&src_fs, &base, &dst_fs, &cand).await
-                };
-                match res {
-                    Ok(_) => ok += 1,
-                    Err(e) => failed.push(format!("{base}: {e}")),
+                Ok(remote_ops::Owner::Orphan { marker }) => {
+                    toast(ui, 2, remote_ops::orphan_message(&remote, &marker));
+                    return false;
+                }
+                Ok(remote_ops::Owner::Native) => {}
+                Err(e) => {
+                    toast(ui, 2, e);
+                    return false;
                 }
             }
-            let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_busy(false));
-            if ok > 0 {
-                let _ = Box::pin(handle_cmd(ctx, ui, Cmd::FilesRefresh { seq: -1 })).await;
+            Box::pin(native_upload_paths(ctx, ui, &remote, &dest, &paths)).await
+        }
+        Cmd::ShellUploadCancel => {
+            shell_upload_take();
+            let _ = ui.upgrade_in_event_loop(|ui| ui.global::<LocalG>().set_up_external(false));
+            false
+        }
+        Cmd::ShellMenuRegister => {
+            // 注册/移除只动自己名下的 verb 键（HKCU），不需要提权
+            match shell_menu::register() {
+                Ok(exe) => {
+                    logging::event("info", "shell", &format!("右键菜单已注册：{}", exe.display()));
+                    set_shell_menu_status(ui).await;
+                    toast(ui, 1, rcgui_i18n::t("右键菜单已注册（资源管理器无需重启即可生效）"));
+                }
+                Err(e) => toast(ui, 2, rcgui_i18n::f("注册失败: {}", &[&(e)])),
             }
-            let where_ = if path.is_empty() {
-                "/".to_string()
-            } else {
-                path.clone()
-            };
-            if failed.is_empty() {
-                let extra = if renamed > 0 {
-                    rcgui_i18n::f("（{} 个同名文件已自动改名）", &[&(renamed)])
-                } else {
-                    String::new()
-                };
-                toast(
-                    ui,
-                    1,
-                    rcgui_i18n::f(
-                        "已上传 {}/{} 项到 {}{}",
-                        &[&(ok), &(total), &(where_), &(extra)],
-                    ),
-                );
-            } else {
-                toast(
-                    ui,
-                    2,
-                    rcgui_i18n::f(
-                        "上传完成 {}/{}，失败 {}：{}",
-                        &[&(ok), &(total), &(failed.len()), &(failed.join("；"))],
-                    ),
-                );
+            false
+        }
+        Cmd::ShellMenuRemove => {
+            match shell_menu::unregister() {
+                Ok(()) => {
+                    logging::event("info", "shell", "右键菜单已移除");
+                    set_shell_menu_status(ui).await;
+                    toast(ui, 1, rcgui_i18n::t("右键菜单已移除"));
+                }
+                Err(e) => toast(ui, 2, rcgui_i18n::f("移除失败: {}", &[&(e)])),
             }
             false
         }
@@ -7376,16 +7875,24 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             let dst_fs = format!("{remote}:{path}");
             let src_fs = local_fs(src.parent().unwrap_or(Path::new(".")));
             let _ = ui.upgrade_in_event_loop(|ui| ui.global::<LocalG>().set_busy(true));
-            let res = client.copyfile(&src_fs, &name, &dst_fs, &cand).await;
+            let res = copy_file_upload(&client, &src_fs, &name, &dst_fs, &cand, &src).await;
             let _ = ui.upgrade_in_event_loop(|ui| ui.global::<LocalG>().set_busy(false));
             match res {
-                Ok(_) => {
+                Ok(skipped) => {
                     let _ = Box::pin(handle_cmd(ctx, ui, Cmd::FilesRefresh { seq: -1 })).await;
-                    let extra = if cand != name {
-                        rcgui_i18n::t("（同名已自动改名）")
+                    let mut extra = if cand != name {
+                        rcgui_i18n::t("（同名已自动改名）").to_string()
                     } else {
-                        ""
+                        String::new()
                     };
+                    if skipped {
+                        if !extra.is_empty() {
+                            extra.push('；');
+                        }
+                        extra.push_str(&rcgui_i18n::t(
+                            "（空文件：后端哈希口径不同，跳过了哈希校验）",
+                        ));
+                    }
                     toast(ui, 1, rcgui_i18n::f("已上传 {}{}", &[&(cand), &(extra)]));
                 }
                 Err(e) => toast(ui, 2, rcgui_i18n::f("上传失败: {}", &[&(e)])),
@@ -7485,7 +7992,24 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
         }
         Cmd::LocalUploadToList { path, seq } => {
             // 「上传到…」对话框：只列远程的子文件夹（和 FilesMoveList 一个套路）。
-            let (remote, _) = ui_files_pos(ui).await;
+            // 右键上传（up-external）的远程来自对话框里的选择框，不跟随文件页选中。
+            let external = read_ui(ui, |ui| ui.global::<LocalG>().get_up_external())
+                .await
+                .unwrap_or(false);
+            let remote = if external {
+                read_ui(ui, |ui| {
+                    let g = ui.global::<LocalG>();
+                    let idx = g.get_up_remote_idx().max(0) as usize;
+                    g.get_up_remotes()
+                        .row_data(idx)
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .await
+                .unwrap_or_default()
+            } else {
+                ui_files_pos(ui).await.0
+            };
             if remote.is_empty() {
                 let _ = ui.upgrade_in_event_loop(move |ui| {
                     ui.global::<LocalG>().set_up_busy(false);
@@ -7597,6 +8121,8 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             let mut existing: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
             let total = items.len();
             let mut ok = 0usize;
+            // 走了「0 字节 × teldrive」豁免重传的文件数：要在汇总提示里注明
+            let mut checksum_skips = 0usize;
             let mut failed: Vec<String> = Vec::new();
             let _ = ui.upgrade_in_event_loop(|ui| ui.global::<LocalG>().set_busy(true));
             for (name, is_dir) in &items {
@@ -7607,19 +8133,49 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                     unique_file_name(name, &existing)
                 };
                 existing.push(cand.clone());
-                let dst_fs = format!("{remote}:{}", join_path(&dest, &cand));
                 let src_fs = if *is_dir {
                     local_fs(&src)
                 } else {
                     local_fs(src.parent().unwrap_or(Path::new(".")))
                 };
+                // 目录：sync/copy 把**目录内容**拷进 remote:dest/cand（cand 在 fs 里）。
+                // 文件：fs 不带 cand，cand 作为 dstRemote——早先文件分支把 cand 同时
+                // 拼进 fs 和 dstRemote，落点会变成 remote:dest/cand/cand。
                 let res = if *is_dir {
-                    client.sync_copy(&src_fs, &dst_fs, true).await
+                    let dst_fs = format!("{remote}:{}", join_path(&dest, &cand));
+                    match client.sync_copy(&src_fs, &dst_fs, true).await {
+                        Ok(()) => Ok(0usize),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if msg.contains("corrupted on transfer") && msg.contains("teldrive") {
+                                let (ok_n, fails) = rescue_dir_empty_files(
+                                    &client,
+                                    &remote,
+                                    &join_path(&dest, &cand),
+                                    &src,
+                                )
+                                .await;
+                                if fails.is_empty() {
+                                    Ok(ok_n)
+                                } else {
+                                    Err(format!("{msg}；{}", fails.join("；")))
+                                }
+                            } else {
+                                Err(msg)
+                            }
+                        }
+                    }
                 } else {
-                    client.copyfile(&src_fs, name, &dst_fs, &cand).await
+                    let dst_fs = format!("{remote}:{dest}");
+                    copy_file_upload(&client, &src_fs, name, &dst_fs, &cand, &src)
+                        .await
+                        .map(|skipped| skipped as usize)
                 };
                 match res {
-                    Ok(_) => ok += 1,
+                    Ok(skips) => {
+                        ok += 1;
+                        checksum_skips += skips;
+                    }
                     Err(e) => failed.push(format!("{name}: {e}")),
                 }
             }
@@ -7635,10 +8191,18 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             });
             let _ = Box::pin(handle_cmd(ctx, ui, Cmd::FilesRefresh { seq: -1 })).await;
             if failed.is_empty() {
+                let extra = if checksum_skips > 0 {
+                    rcgui_i18n::f(
+                        "（{} 个空文件因后端哈希口径不同跳过了哈希校验）",
+                        &[&(checksum_skips)],
+                    )
+                } else {
+                    String::new()
+                };
                 toast(
                     ui,
                     1,
-                    rcgui_i18n::f("已上传 {}/{} 项到 {}", &[&(ok), &(total), &(dest)]),
+                    rcgui_i18n::f("已上传 {}/{} 项到 {}{}", &[&(ok), &(total), &(dest), &(extra)]),
                 );
             } else {
                 toast(
@@ -9298,6 +9862,22 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             false
         }
         Cmd::OptionsLoad => {
+            // 端口是本程序自己的启动设置（不问 rclone）：与运行参数一起在进入
+            // 设置页时装进界面。0 显示为空串，与「0 = 自动」的语义一致。
+            let core_port = {
+                let cfg = ctx.cfg.lock().unwrap();
+                cfg.core.port
+            };
+            let port_text = if core_port == 0 {
+                String::new()
+            } else {
+                core_port.to_string()
+            };
+            let shell_status = shell_menu::status_text();
+            let _ = ui.upgrade_in_event_loop(move |ui| {
+                ui.global::<SettingsG>().set_opt_port(port_text.into());
+                ui.global::<SettingsG>().set_shell_menu_status(shell_status.into());
+            });
             let client = ctx.rc.client().await;
             match client.options_get().await {
                 Ok(v) => {
@@ -9373,6 +9953,57 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             let client = ctx.rc.client().await;
             match client.options_set(opts).await {
                 Ok(()) => toast(ui, 1, rcgui_i18n::t("运行参数已保存")),
+                Err(e) => toast(ui, 2, rcgui_i18n::f("保存失败: {}", &[&(e)])),
+            }
+            false
+        }
+        Cmd::OptionsPortSave => {
+            // 托管内核的固定 RC 端口。这是**本程序自己的启动参数**，不走
+            // options/set；空串或 0 表示恢复「自动挑空闲端口」。
+            let raw = read_ui(ui, |ui| ui.global::<SettingsG>().get_opt_port().to_string())
+                .await
+                .unwrap_or_default();
+            let text = raw.trim().to_string();
+            let port = if text.is_empty() {
+                0
+            } else {
+                match text.parse::<u16>() {
+                    Ok(p @ 1..=65535) => p,
+                    _ => {
+                        toast(
+                            ui,
+                            2,
+                            rcgui_i18n::t("端口必须是 1-65535 的数字；留空或 0 表示自动选择"),
+                        );
+                        return false;
+                    }
+                }
+            };
+            let changed = {
+                let mut cfg = ctx.cfg.lock().unwrap();
+                let changed = cfg.core.port != port;
+                cfg.core.port = port;
+                changed
+            };
+            match config::save(&ctx.cfg.lock().unwrap()) {
+                Ok(()) => {
+                    logging::event(
+                        "info",
+                        "core",
+                        &format!("固定 RC 端口设置：{}（0=自动）", port),
+                    );
+                    // 正在跑的内核不动：换端口等于换一个 RC 端点，静默重启会让
+                    // 用户以为是同一个连接。固定端口在下次启动内核时生效。
+                    toast(
+                        ui,
+                        1,
+                        if changed && ctx.maint.core.is_running() {
+                            rcgui_i18n::t("端口已保存：正在运行的内核不受影响，下次启动内核时生效")
+                        } else {
+                            rcgui_i18n::t("端口已保存")
+                        },
+                    );
+                }
                 Err(e) => toast(ui, 2, rcgui_i18n::f("保存失败: {}", &[&(e)])),
             }
             false
@@ -10639,6 +11270,21 @@ fn wire_callbacks(
             let _ = tx.send(Cmd::FilesUpload { paths, dest: None });
         }
     });
+    // 上传文件夹：系统选择器原生支持多选（rfd pick_folders）。目录本身交给
+    // FilesUpload 的 sync/copy 递归分支，与拖拽文件夹同一条路径。
+    ui.on_files_upload_folder_pick({
+        let tx = tx.clone();
+        move || {
+            let paths = rfd::FileDialog::new()
+                .set_title(rcgui_i18n::t("选择要上传的文件夹"))
+                .pick_folders()
+                .unwrap_or_default();
+            if paths.is_empty() {
+                return;
+            }
+            let _ = tx.send(Cmd::FilesUpload { paths, dest: None });
+        }
+    });
     ui.on_files_sort_by({
         let tx = tx.clone();
         move |key| {
@@ -11016,6 +11662,8 @@ fn wire_callbacks(
             }
             let count = lg.get_checked_count().max(1);
             lg.set_up_count(count);
+            // 本机列表场景不是右键上传会话：清掉外部标记，确认仍读本机勾选行
+            lg.set_up_external(false);
             lg.set_up_dirs(ModelRc::from(Rc::new(
                 VecModel::from(Vec::<MoveDir>::new()),
             )));
@@ -11068,6 +11716,46 @@ fn wire_callbacks(
             }
             // 直接走「上传到指定目录」的命令，避免二次弹框
             let _ = tx.send(Cmd::LocalUploadTo { dest });
+        }
+    });
+    // ---- 资源管理器右键上传：确认 / 取消 ----
+    // 确认时把对话框里选中的远程一起带走：FilesUpload 是执行时再读当前远程，
+    // 对话框开着的那段时间远程可能被切换，目标必须以确认瞬间为准。
+    ui.on_ext_upload_confirm({
+        let tx = tx.clone();
+        let ui = ui.as_weak();
+        move || {
+            let Some(ui) = ui.upgrade() else { return };
+            let g = ui.global::<LocalG>();
+            let dest = g.get_up_path().to_string();
+            let idx = g.get_up_remote_idx().max(0) as usize;
+            let remote = ui
+                .global::<LocalG>()
+                .get_up_remotes()
+                .row_data(idx)
+                .unwrap_or_default()
+                .to_string();
+            let _ = tx.send(Cmd::ShellUploadTo { remote, dest });
+        }
+    });
+    ui.on_ext_upload_cancel({
+        let tx = tx.clone();
+        move || {
+            // 取消 = 会话作废，暂存的路径全部清掉，不留残余
+            let _ = tx.send(Cmd::ShellUploadCancel);
+        }
+    });
+    // ---- 资源管理器集成（设置页） ----
+    ui.on_shell_menu_register({
+        let tx = tx.clone();
+        move || {
+            let _ = tx.send(Cmd::ShellMenuRegister);
+        }
+    });
+    ui.on_shell_menu_remove({
+        let tx = tx.clone();
+        move || {
+            let _ = tx.send(Cmd::ShellMenuRemove);
         }
     });
     // ---- 拖拽 ----
@@ -11453,6 +12141,24 @@ fn wire_callbacks(
         let tx = tx.clone();
         move || {
             let _ = tx.send(Cmd::OptionsSave);
+        }
+    });
+    ui.on_options_save_port({
+        let tx = tx.clone();
+        move || {
+            let _ = tx.send(Cmd::OptionsPortSave);
+        }
+    });
+    ui.on_shell_menu_register({
+        let tx = tx.clone();
+        move || {
+            let _ = tx.send(Cmd::ShellMenuRegister);
+        }
+    });
+    ui.on_shell_menu_remove({
+        let tx = tx.clone();
+        move || {
+            let _ = tx.send(Cmd::ShellMenuRemove);
         }
     });
     ui.on_plugins_rescan({
