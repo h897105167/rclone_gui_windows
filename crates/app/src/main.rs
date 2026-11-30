@@ -14550,9 +14550,20 @@ mod tests {
             tab0[scroll..grid].contains("width: parent.width;"),
             "设置页的滚动内容没有绑到视口宽度：窗口一窄就横向溢出，右边被切掉"
         );
+        // Slint 的 GridLayout 没有 `columns`（那是 Qt 的写法）：写成那样不是布局出错，
+        // 而是整个 crate 编译失败（Unknown property in GridLayout）。列数是子项的
+        // row/col 摆出来的，所以这里查的是「后两张卡会随宽度换行换列」。
         assert!(
-            tab0.contains("columns: root.width >= 1180px ? 3 :"),
-            "常规页的卡片网格写死了列数：窄窗口下每列放不下卡片里最宽的一行，控件会被裁"
+            !tab0.contains("columns:"),
+            "常规页的网格用了不存在的 columns 属性：Slint 会直接编译失败"
+        );
+        assert!(
+            tab0.matches("row: root.width").count() >= 2,
+            "后两张卡没有按窗口宽度换行：窄窗口下每列放不下卡片里最宽的一行，控件会被裁"
+        );
+        assert!(
+            tab0.contains("col: root.width >= 1180px ? 2 : 0;"),
+            "第三张卡没有退回左列：窄窗口下它会被挤在右边看不见的地方"
         );
     }
 }

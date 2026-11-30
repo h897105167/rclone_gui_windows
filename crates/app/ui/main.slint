@@ -5510,15 +5510,22 @@ component SettingsView inherits Rectangle {
             // HorizontalLayout 按内容 preferred 宽度分配，窄卡吃不满增量（实测）。
             GridLayout {
                 spacing: 12px;
-                // 列数跟着窗口宽度走：三列等分时每张卡只能拿到约三分之一宽度，
+                // 位置跟着窗口宽度走：三列等分时每张卡只能拿到约三分之一宽度，
                 // 而卡片里最宽的一行（标签 + 下拉框、或三个复选框并排）本身就有
                 // 最小宽度，窗口不够宽时这一行放不下 —— 文字被裁、控件被挤出可视区。
                 // 窄窗口降到两列、一列，卡片改为上下排，代价是页面变长（可以纵向
                 // 滚动），换来的是内容不再横向溢出。
-                columns: root.width >= 1180px ? 3 : (root.width >= 820px ? 2 : 1);
+                //
+                // Slint 的 GridLayout 没有「列数」这种属性（那是 Qt 的写法，写上会
+                // 直接编译失败：Unknown property columns in GridLayout）。这里的列数
+                // 是子项的 row/col 摆出来的 —— 每张卡自己算出该落到第几行第几列，
+                // 表达式随窗口宽度重新求值，网格跟着重排。
                         if root.tab == 0 : Card {
                         title: @tr("外观与启动");
                         horizontal-stretch: 1;
+                        // 第一张卡始终在左上角；列数由后两张卡让开多少列决定。
+                        row: 0;
+                        col: 0;
                         VerticalLayout {
                             spacing: 10px;
                             HorizontalLayout {
@@ -5598,6 +5605,10 @@ component SettingsView inherits Rectangle {
                 if root.tab == 0 : Card {
                         title: @tr("轻量模式");
                         horizontal-stretch: 1;
+                        // 宽窗口时在右上角（三列）；窄一档时向右挤（两列）；再窄就换到
+                        // 第二行（一列）。
+                        row: root.width >= 820px ? 0 : 1;
+                        col: root.width >= 820px ? 1 : 0;
                         VerticalLayout {
                             spacing: 10px;
                             CheckBox {
@@ -5637,6 +5648,9 @@ component SettingsView inherits Rectangle {
                     }
                 if root.tab == 0 : Card {
                     title: @tr("资源管理器集成（右键上传）");
+                    // 三列时在右上，两列时落到第二行，一列时落到第三行。
+                    row: root.width >= 1180px ? 0 : (root.width >= 820px ? 1 : 2);
+                    col: root.width >= 1180px ? 2 : 0;
                     VerticalLayout {
                         spacing: 10px;
                         HorizontalLayout {
