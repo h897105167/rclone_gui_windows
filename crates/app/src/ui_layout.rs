@@ -167,14 +167,18 @@ fn name_of(element: &ElementHandle) -> String {
         .unwrap_or_else(|| "<无 id>".to_string())
 }
 
-/// 把测试时钟往前推，让缓动走完。
+/// 把测试时钟往前推，让缓动走完，并把新出现的条件元素实例化。
 ///
 /// 设置页得滚到第二屏才看得见下面的卡片，而滚轮滚动是 180ms 的缓动
 /// （i-slint-core 的 `WHEEL_SCROLL_DURATION`），不推进时钟就取样，读到的是
 /// 滚动前的坐标。后端自带的 `mock_elapsed_time` 只在对包外的 `internal`
 /// 特性下导出，那个特性又会把仓库内的测试字体 `include_bytes!` 进编译，
-/// 装在发布包上会直接编译失败；所以这里用同样三步自己推。
-fn advance_test_clock(ms: u64) {
+/// 装在发布包上会直接编译失败；所以这里照它的步骤自己推。
+///
+/// 最后一步不能省：设置页本身挂在 `if NavG.idx == 8` 之下，其中「资源管理器集成」
+/// 那张卡又挂在 `if root.tab == 0` 之下。条件元素要跑一次实例化才会进入元素树，
+/// 只切属性不跑这一步，`find_all()` 里永远看不到那张卡。
+fn advance_test_clock(ui: &MainWindow, ms: u64) {
     let tick = i_slint_core::animations::CURRENT_ANIMATION_DRIVER.with(|driver| {
         let mut tick = driver.current_tick();
         tick += std::time::Duration::from_millis(ms);
@@ -183,6 +187,7 @@ fn advance_test_clock(ms: u64) {
     });
     i_slint_core::timers::TimerList::maybe_activate_timers(tick);
     i_slint_core::properties::ChangeTracker::run_change_handlers();
+    i_slint_core::window::WindowInner::from_pub(ui.window()).ensure_tree_instantiated();
 }
 
 /// 一张卡片在某次取样里的样子：内容区矩形，加上当时看得见的后代元素。
@@ -322,10 +327,10 @@ fn the_settings_page_keeps_its_controls_inside_the_cards() {
             scale: 1.0,
             english: false,
         },
-        // 1380 宽才够 1180px 的页内宽，三列卡片只在这里出现。
+        // 页内宽要够 1180px 才有三列，而侧栏固定占 220px，所以窗口得 1400 以上。
         Case {
             name: "三列/中文",
-            width: 1380,
+            width: 1460,
             height: 900,
             scale: 1.0,
             english: false,
@@ -403,6 +408,8 @@ fn check_case(case: &Case) {
     );
 
     // 分屏取样：滚出视口的元素不在 find_all() 的结果里，只有滚到它才看得见。
+    // 取样前先跑一次实例化，让刚切过去的设置页和它里面按页签显示的元素都进树。
+    advance_test_clock(&ui, 0);
     let scroll = by_id(&ui, "settings-scroll");
     let mut seen = Seen::default();
     let mut previous: Option<f32> = None;
@@ -445,7 +452,7 @@ fn check_case(case: &Case) {
         scroll.scroll(0.0, step);
         // 滚轮滚动是 180ms 的缓动（i-slint-core items/flickable.rs 的
         // WHEEL_SCROLL_DURATION），不等它走完就读位置会读到滚动前的坐标。
-        advance_test_clock(220);
+        advance_test_clock(&ui, 220);
     }
     assert!(
         seen.complete(),
