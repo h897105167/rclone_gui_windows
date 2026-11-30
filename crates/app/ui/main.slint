@@ -5493,8 +5493,8 @@ component SettingsView inherits Rectangle {
             Rectangle {}
         }
         Rectangle { height: 1px; background: ThemeG.border; }
-        ScrollView {
-        VerticalLayout {
+        settings-scroll := ScrollView {
+        settings-body := VerticalLayout {
             // 绑到视口宽度：ScrollView 的内容区默认按子项「首选宽度」算，而这里
             // 首选宽度是三张卡片各自的最小宽度之和，窗口一窄内容就比视口宽 ——
             // 结果是整页只往右滚、控件被切在右边，这正是「设置页拉小窗口就乱」的
@@ -5526,7 +5526,7 @@ component SettingsView inherits Rectangle {
                         // 第一张卡始终在左上角；列数由后两张卡让开多少列决定。
                         row: 0;
                         col: 0;
-                        VerticalLayout {
+                        appearance-body := VerticalLayout {
                             spacing: 10px;
                             HorizontalLayout {
                                 spacing: 8px;
@@ -5570,12 +5570,12 @@ component SettingsView inherits Rectangle {
                                 }
                                 Text { text: SettingsG.accents[SettingsG.accent-idx]; font-size: 12px; color: ThemeG.text-dim; vertical-alignment: center; }
                             }
-                            HorizontalLayout {
+                            startup-row := HorizontalLayout {
                                 spacing: 20px;
                                 height: 28px;
-                                CheckBox { checked <=> SettingsG.autostart; text: @tr("开机自启"); toggled => { root.save(); } }
-                                CheckBox { checked <=> SettingsG.silent; text: @tr("静默启动（仅托盘）"); toggled => { root.save(); } }
-                                CheckBox {
+                                check-autostart := CheckBox { checked <=> SettingsG.autostart; text: @tr("开机自启"); toggled => { root.save(); } }
+                                check-silent := CheckBox { checked <=> SettingsG.silent; text: @tr("静默启动（仅托盘）"); toggled => { root.save(); } }
+                                check-close-tray := CheckBox {
                                     checked <=> SettingsG.close-to-tray;
                                     text: @tr("关闭窗口时隐藏到托盘区");
                                     toggled => { root.save(); }
@@ -5609,7 +5609,7 @@ component SettingsView inherits Rectangle {
                         // 第二行（一列）。
                         row: root.width >= 820px ? 0 : 1;
                         col: root.width >= 820px ? 1 : 0;
-                        VerticalLayout {
+                        light-body := VerticalLayout {
                             spacing: 10px;
                             CheckBox {
                                 checked <=> MaintenanceG.lightweight-enabled;
@@ -5651,7 +5651,7 @@ component SettingsView inherits Rectangle {
                     // 三列时在右上，两列时落到第二行，一列时落到第三行。
                     row: root.width >= 1180px ? 0 : (root.width >= 820px ? 1 : 2);
                     col: root.width >= 1180px ? 2 : 0;
-                    VerticalLayout {
+                    shell-body := VerticalLayout {
                         spacing: 10px;
                         HorizontalLayout {
                             spacing: 8px;

@@ -37,6 +37,8 @@ mod state;
 mod store;
 mod sync_tasks;
 mod sync_watch;
+#[cfg(test)]
+mod ui_layout;
 mod update;
 mod upload_reason;
 
