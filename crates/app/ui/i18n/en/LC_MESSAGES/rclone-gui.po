@@ -1525,3 +1525,9 @@ msgstr "refused"
 
 msgid "服务器"
 msgstr "the server"
+
+msgid "；其中 {} 个站点回的是已有的文件，没有重新上传"
+msgstr "; {} of them were files the site already had, so they were not uploaded again"
+
+msgid "（站点说这些文件在 {}）"
+msgstr " (the site says these files are in {})"

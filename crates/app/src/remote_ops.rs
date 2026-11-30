@@ -339,6 +339,9 @@ pub struct Uploaded {
     pub name: String,
     pub single: bool,
     pub dedup: usize,
+    /// 站点说「这个文件已经有了」时，它自己说的位置；只在和这次选的目录不一样时
+    /// 记录，用来告诉用户文件其实不在他看的这一层。
+    pub elsewhere: Vec<String>,
 }
 
 impl Uploaded {
@@ -348,9 +351,18 @@ impl Uploaded {
             let mut s = rcgui_i18n::f("已上传 {} 个文件到 {}", &[&self.ok.to_string(), &where_]);
             if self.dedup > 0 {
                 s.push_str(&rcgui_i18n::f(
-                    "；其中 {} 个远端已有同一份内容，直接复用了直链",
+                    "；其中 {} 个站点回的是已有的文件，没有重新上传",
                     &[&self.dedup.to_string()],
                 ));
+                if !self.elsewhere.is_empty() {
+                    let mut dirs: Vec<&str> = self.elsewhere.iter().map(String::as_str).collect();
+                    dirs.sort_unstable();
+                    dirs.dedup();
+                    s.push_str(&rcgui_i18n::f(
+                        "（站点说这些文件在 {}）",
+                        &[&dirs.join("、")],
+                    ));
+                }
             }
             (1, s)
         } else {
@@ -444,7 +456,8 @@ pub async fn upload_paths(
             up.failed.push(format!("{}: {e}", fname));
             continue;
         }
-        let extra = plugin_upload_args(remote, &join_dir(dir, &rel), &fname, &key);
+        let target = join_dir(dir, &rel);
+        let extra = plugin_upload_args(remote, &target, &fname, &key);
         match forward(ctx, &owner, remote, UPLOAD, extra).await {
             Ok(v) => {
                 let name = v
@@ -454,6 +467,14 @@ pub async fn upload_paths(
                     .to_string();
                 if v.get("deduped").and_then(Value::as_bool).unwrap_or(false) {
                     up.dedup += 1;
+                    // 站点的去重可能跨目录：它按内容（或别的规则）认出「已经有了」，
+                    // 那条记录未必在这层。插件说了落点就照着说，别让用户以为文件
+                    // 就在他刚看的目录里。
+                    if let Some(at) = v.get("folder").and_then(Value::as_str) {
+                        if at.trim_matches('/') != target.trim_matches('/') {
+                            up.elsewhere.push(at.trim_matches('/').to_string());
+                        }
+                    }
                 }
                 // 名字记下来是为了「直链已复制」那句提示能说出是哪个文件；
                 // 直链只有站点给了才有，去重命中时通常没有。
@@ -999,6 +1020,39 @@ mod tests {
         let (level, msg) = up.report("相册");
         assert_eq!(level, 1);
         assert!(msg.contains("3") && msg.contains("相册"), "{msg}");
+    }
+
+    /// 站点说「已经有一份」时，界面只能说它知道的：站点回了已有文件，没有重传。
+    ///
+    /// 旧文案写「同一份内容……复用了直链」——宿主既没比对内容，也拿不到能用的
+    /// 直链，等于替站点编了个原因。
+    #[test]
+    fn a_dedupe_does_not_claim_identical_content() {
+        let up = Uploaded {
+            total: 2,
+            ok: 2,
+            dedup: 2,
+            ..Default::default()
+        };
+        let (_level, msg) = up.report("相册");
+        assert!(msg.contains("已有的文件"), "{msg}");
+        assert!(!msg.contains("同一份内容"), "{msg}");
+        assert!(!msg.contains("直链"), "{msg}");
+    }
+
+    /// 跨目录去重：站点认出的那条不在用户看着的目录里，得说清它在哪里。
+    #[test]
+    fn a_dedupe_elsewhere_says_where_the_file_is() {
+        let up = Uploaded {
+            total: 2,
+            ok: 2,
+            dedup: 2,
+            elsewhere: vec!["album".into(), "album/2026".into()],
+            ..Default::default()
+        };
+        let (_level, msg) = up.report("archive");
+        assert!(msg.contains("已有的文件"), "{msg}");
+        assert!(msg.contains("album/2026"), "{msg}");
     }
 
     #[test]
