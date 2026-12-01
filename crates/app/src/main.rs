@@ -2192,7 +2192,14 @@ fn done_task_rows(
         // 不看 error 就会把一次 500 画成「已完成 100%」，用户完全看不出文件没下来。
         let failed = !it.error.is_empty();
         let progress = if failed {
-            fmt_percent(it.size, if it.size > 0.0 { it.bytes / it.size * 100.0 } else { 0.0 })
+            fmt_percent(
+                it.size,
+                if it.size > 0.0 {
+                    it.bytes / it.size * 100.0
+                } else {
+                    0.0
+                },
+            )
         } else {
             "100%".to_string()
         };
@@ -2241,7 +2248,10 @@ fn report_task_failures(
         let key = format!("{group}|{}", it.name);
         still.insert(key.clone());
         if seen.insert(key) {
-            fresh.push(rcgui_i18n::f("传输失败: {}（{}）", &[&(it.name), &(it.error)]));
+            fresh.push(rcgui_i18n::f(
+                "传输失败: {}（{}）",
+                &[&(it.name), &(it.error)],
+            ));
         }
     }
     seen.retain(|k| still.contains(k));
