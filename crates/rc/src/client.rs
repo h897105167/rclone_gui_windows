@@ -21,6 +21,79 @@ fn decode_listing(mut reply: Value) -> RcResult<Vec<ListEntry>> {
     }
 }
 
+/// 从非 2xx 响应正文里取出能给人看的错误说明。
+///
+/// rclone 自己回 `{"error": "..."}`；alist 之类把失败包在
+/// `{"code":500,"message":"...","data":null}` 里，**根本没有 `error` 字段**。
+/// 以前只认 `error`，取不到就退回 `HTTP 500`，于是 123pan 回的
+/// 「自用下载流量不足，请购买自用下载流量或套餐」整段丢失：用户只看到
+/// 「HTTP 500」，既不知道原因，也没法把这句话发给别人排查。
+///
+/// 取值顺序 `error` → `message` → `msg` → 原始正文（压缩空白后截断）。
+/// 正文不是 JSON 时（Go 的 `404 page not found`）原样返回，同样比吞掉有用。
+/// 返回空串表示正文确实什么都没有，由调用方补 `HTTP {code}`。
+fn decode_error_body(text: &str) -> String {
+    /// 截断长度：够看清原因，又不至于把一整页 HTML 错误页塞进历史面板。
+    const MAX_CHARS: usize = 600;
+
+    let from_json = serde_json::from_str::<Value>(text).ok().and_then(|v| {
+        ["error", "message", "msg"]
+            .iter()
+            .filter_map(|k| v.get(k).and_then(|x| x.as_str()))
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    let detail = from_json.unwrap_or_else(|| {
+        // 非 JSON：把换行压成空格，避免一行错误撑成几百行历史。
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    });
+    detail.chars().take(MAX_CHARS).collect()
+}
+
+#[cfg(test)]
+mod error_body_tests {
+    use super::*;
+
+    /// 现场报文：alist 把 123pan 的失败包成 message，没有 error 字段。
+    /// 这里用 json! 拼，避免手写嵌套引号时把报文写坏——写坏了测试就测不到真实形态。
+    #[test]
+    fn alist_message_field_is_not_swallowed() {
+        let body = json!({
+            "code": 500,
+            "message": "failed link: failed get link: get link of 鲸鱼娘.png failed: pan123: api error code=5113 message=\"自用下载流量不足，请购买自用下载流量或套餐\"",
+            "data": null
+        })
+        .to_string();
+        let msg = decode_error_body(&body);
+        assert!(msg.contains("自用下载流量不足"), "实际取到：{msg}");
+        assert!(msg.contains("failed link"), "实际取到：{msg}");
+    }
+
+    /// rclone 自己用的是 error 字段，优先级高于 message。
+    #[test]
+    fn rclone_error_field_wins() {
+        let body = r#"{"error":"object not found","message":"ignored"}"#;
+        assert_eq!(decode_error_body(body), "object not found");
+    }
+
+    /// 空正文交给调用方补状态码，而不是返回一个空说明。
+    #[test]
+    fn empty_body_stays_empty() {
+        assert_eq!(decode_error_body(""), "");
+        assert_eq!(decode_error_body(r#"{"data":null}"#), "");
+    }
+
+    /// 非 JSON 正文（反代/网关的 HTML 错误页）也要留一点，不能只剩状态码。
+    #[test]
+    fn non_json_body_is_kept_and_flattened() {
+        assert_eq!(decode_error_body("404 page not found"), "404 page not found");
+        assert_eq!(decode_error_body("a\n  b\t c"), "a b c");
+        let long = "x".repeat(5000);
+        assert_eq!(decode_error_body(&long).chars().count(), 600);
+    }
+}
+
 #[cfg(test)]
 mod listing_tests {
     use super::*;
@@ -114,15 +187,16 @@ impl RcClient {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            let msg = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| {
-                    v.get("error")
-                        .and_then(|e| e.as_str())
-                        .map(|s| s.to_string())
-                })
-                .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-            let kind = classify_response(status.as_u16(), &msg);
+            let code = status.as_u16();
+            let detail = decode_error_body(&text);
+            // 分类只看正文，不带 `HTTP 500:` 前缀：
+            // 「404 + 空正文」必须仍判成「方法不存在」，否则旧方法名回退会失效。
+            let kind = classify_response(code, &detail);
+            let msg = if detail.is_empty() {
+                format!("HTTP {code}")
+            } else {
+                format!("HTTP {code}: {detail}")
+            };
             return Err(RcError::new(kind, method, msg));
         }
         if text.trim().is_empty() {
