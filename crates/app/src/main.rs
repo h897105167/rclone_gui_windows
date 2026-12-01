@@ -2034,6 +2034,9 @@ async fn build_tasks(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
     // 改为完全不用 job_list/job_status：core/transferred 返回实际传输文件（group=job/xxx），
     // core/stats.transferring 提供运行中速度，两者结合即可构建任务列表。
     let mut tmap: std::collections::HashMap<String, TItem> = std::collections::HashMap::new();
+    // 失败清单按 (job, 文件名) 逐条收：tmap 以 job 为键，一个 job 里多个文件失败会互相覆盖，
+    // 只留最后一条。上报要走这里，才能把一批上传里的每个失败文件都说出来。
+    let mut failures: Vec<(String, String, String)> = Vec::new();
     if let Ok(v) = client.core_transferred().await {
         let arr = v
             .get("transferred")
@@ -2074,6 +2077,9 @@ async fn build_tasks(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
+            if !error.is_empty() {
+                failures.push((format!("{group}|{name}"), name.clone(), error.clone()));
+            }
             tmap.insert(
                 group,
                 TItem {
@@ -2107,7 +2113,7 @@ async fn build_tasks(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
 
     // 已完成的任务；`live` 里还在传的条目跳过，免得同一个文件在列表里出现两次
     let done_rows = done_task_rows(&tmap, &live, &serves, &hints);
-    report_task_failures(ctx, ui, &tmap);
+    report_task_failures(ctx, ui, &failures);
     // 快路径（`refresh_tasks_fast`）复用这两份快照：已完成行原样写回，运行集合用来判断
     // 「还是同一批任务在跑」还是「有文件开始/传完，必须重取 core/transferred」。
     ctx.tasks_done.lock().unwrap().clone_from(&done_rows);
@@ -2234,24 +2240,17 @@ fn done_task_rows(
 fn report_task_failures(
     ctx: &Arc<Ctx>,
     ui: &Weak<MainWindow>,
-    tmap: &std::collections::HashMap<String, TItem>,
+    failures: &[(String, String, String)],
 ) {
     let mut seen = ctx.failed_reported.lock().unwrap();
     let mut fresh: Vec<String> = Vec::new();
     // 这一轮还在失败的 key：用来把已经恢复/被清掉的旧记录丢掉，
     // 否则用户重试成功后又失败一次，反而被当成「报过了」而静音。
     let mut still: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (group, it) in tmap {
-        if it.error.is_empty() {
-            continue;
-        }
-        let key = format!("{group}|{}", it.name);
+    for (key, name, error) in failures {
         still.insert(key.clone());
-        if seen.insert(key) {
-            fresh.push(rcgui_i18n::f(
-                "传输失败: {}（{}）",
-                &[&(it.name), &(it.error)],
-            ));
+        if seen.insert(key.clone()) {
+            fresh.push(rcgui_i18n::f("传输失败: {}（{}）", &[name, error]));
         }
     }
     seen.retain(|k| still.contains(k));
