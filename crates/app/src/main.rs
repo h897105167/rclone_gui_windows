@@ -14619,9 +14619,11 @@ mod tests {
         for (marker, op) in [
             ("Cmd::MountAdd => {", "client.mount("),
             ("Cmd::ServeStart => {", "client.serve_start("),
+            // 下载落到独立的下载函数里跑：命令循环是串行的，就地 await 会把
+            // 整个界面堵到传完。特征动作因此是这个函数，而不是它内部的 copyfile。
             (
                 "Cmd::FilesDownload { name, local } => {",
-                "client.copyfile(",
+                "download_one_into(",
             ),
             ("Cmd::FilesMoveList { path, seq } => {", "client.list("),
             ("Cmd::RemoteEditLoad { name } => {", "client.config_get("),
