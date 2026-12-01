@@ -12965,10 +12965,20 @@ fn init_upload_picker(ui: &MainWindow, tx: mpsc::UnboundedSender<Cmd>) {
     picker.on_pick_remote({
         let go = go.clone();
         let ui = ui.as_weak();
-        move |idx| {
-            // 选择框改的是会话远程，清单要从新远程的根开始重列
+        move |name| {
+            // 选择框改的是会话远程，清单要从新远程的根开始重列。
+            // ComboBox 给的是文本，按名字反查下标；查不到（列表刚被换掉）就当第一个。
             if let Some(ui) = ui.upgrade() {
-                ui.global::<LocalG>().set_up_remote_idx(idx.max(0));
+                let g = ui.global::<LocalG>();
+                let remotes = g.get_up_remotes();
+                let mut idx = 0;
+                for i in 0..remotes.row_count() {
+                    if remotes.row_data(i).as_deref() == Some(name.as_str()) {
+                        idx = i as i32;
+                        break;
+                    }
+                }
+                g.set_up_remote_idx(idx);
             }
             go(String::new());
         }

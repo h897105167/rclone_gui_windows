@@ -7510,7 +7510,8 @@ export component UploadPickerWindow inherits Window {
     in-out property <[MoveDir]> up-dirs: [];
     in-out property <string> up-path: "";
 
-    callback pick-remote(int);
+    // ComboBox 的 selected 回调给的是选中项的文本，不是索引
+    callback pick-remote(string);
     callback enter-dir(string);
     callback go-up();
     callback go-root();
