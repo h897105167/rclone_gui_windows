@@ -2073,4 +2073,34 @@ mod upload_temp_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// 路径只许出现在环境变量里，不许进 PowerShell 的脚本文本。
+    ///
+    /// 以前路径是拼进脚本字符串的，靠把单引号翻倍兜底；这条守的是更简单的事实：
+    /// 脚本内容与路径无关，所以引号、分号、换行、`$()` 都不可能是代码。
+    #[test]
+    fn signature_command_never_inlines_the_path() {
+        let hostile = "C:\\tmp\\a'; Remove-Item C:\\ -Recurse; '\n$(calc.exe)\"& whoami";
+        let cmd = signature_command(hostile);
+
+        let env = cmd
+            .get_envs()
+            .find(|(k, _)| k.to_string_lossy() == "RCGUI_SIG_PATH")
+            .expect("必须通过 RCGUI_SIG_PATH 传路径");
+        assert_eq!(env.1.unwrap().to_string_lossy().as_ref(), hostile);
+
+        for a in cmd.get_args() {
+            let s = a.to_string_lossy();
+            assert!(!s.contains(hostile), "参数里不该有路径: {s}");
+            assert!(!s.contains("Remove-Item"), "参数里不该有路径片段: {s}");
+            assert!(!s.contains("calc.exe"), "参数里不该有路径片段: {s}");
+        }
+
+        // 换成另一个路径，命令行完全不变——说明路径没参与拼接
+        let other = signature_command("D:\\x\\b.exe");
+        assert_eq!(
+            cmd.get_args().map(|a| a.to_owned()).collect::<Vec<_>>(),
+            other.get_args().map(|a| a.to_owned()).collect::<Vec<_>>()
+        );
+    }
 }
