@@ -2033,7 +2033,10 @@ async fn build_tasks(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
     // job_list 返回全部 id 的 JSON 响应本身就很大，job_status 还会嵌套历史 job 输出，导致内存暴涨。
     // 改为完全不用 job_list/job_status：core/transferred 返回实际传输文件（group=job/xxx），
     // core/stats.transferring 提供运行中速度，两者结合即可构建任务列表。
-    let mut tmap: std::collections::HashMap<String, TItem> = std::collections::HashMap::new();
+    // 键里带上文件名：同一个 job 竞价并发传多个文件，只用 job 做键会让后来的覆盖先前的，
+    // 任务表里一批文件只剩一行。进行中的列表本来就是按 (job, 文件名) 去重的，这里对齐。
+    let mut tmap: std::collections::HashMap<(String, String), TItem> =
+        std::collections::HashMap::new();
     // 失败清单按 (job, 文件名) 逐条收：tmap 以 job 为键，一个 job 里多个文件失败会互相覆盖，
     // 只留最后一条。上报要走这里，才能把一批上传里的每个失败文件都说出来。
     let mut failures: Vec<(String, String, String)> = Vec::new();
@@ -2081,7 +2084,7 @@ async fn build_tasks(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
                 failures.push((format!("{group}|{name}"), name.clone(), error.clone()));
             }
             tmap.insert(
-                group,
+                (group, name.clone()),
                 TItem {
                     name,
                     src,
@@ -2177,13 +2180,13 @@ fn running_task_rows(
 ///
 /// 这里不看「隐藏已完成」开关：开关只决定显示，快路径要能从缓存里补回这些行。
 fn done_task_rows(
-    tmap: &std::collections::HashMap<String, TItem>,
+    tmap: &std::collections::HashMap<(String, String), TItem>,
     live: &std::collections::HashSet<(String, String)>,
     serves: &[ServeRow],
     hints: &OpHints,
 ) -> Vec<TaskRow> {
     let mut rows: Vec<TaskRow> = Vec::new();
-    for (group, it) in tmap {
+    for ((group, _name), it) in tmap {
         if live.contains(&(group.clone(), it.name.clone())) {
             continue;
         }
