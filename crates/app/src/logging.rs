@@ -167,7 +167,11 @@ pub fn export_logs(data_dir: &Path, to: &Path) -> std::io::Result<Exported> {
             if !path.is_file() {
                 continue;
             }
-            names.push(path.file_name().map(|n| n.to_os_string()).unwrap_or_default());
+            names.push(
+                path.file_name()
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_default(),
+            );
         }
     }
     // 当前文件排最前，其余按名字（rcgui.log.1 / .2 / .3 天然有序）
@@ -179,7 +183,10 @@ pub fn export_logs(data_dir: &Path, to: &Path) -> std::io::Result<Exported> {
 
     let mut body = String::new();
     let stamp = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    body.push_str(&format!("# RCGUI 日志导出\n# 时间: {stamp}\n# 来源: {}\n", dir.display()));
+    body.push_str(&format!(
+        "# RCGUI 日志导出\n# 时间: {stamp}\n# 来源: {}\n",
+        dir.display()
+    ));
     body.push_str("# 说明: 凭据、密码、token 与 URL 查询串已替换为 ***；每行是 JSON（ts/level/target/msg）。\n");
 
     let mut files = 0usize;
@@ -574,13 +581,20 @@ mod tests {
         let logs = log_dir(&dir);
         fs::create_dir_all(&logs).unwrap();
         // 写入时不经过 event()，故意留一条明文，验证导出这一层自己会遮
-        fs::write(logs.join("rcgui.log"), r#"{"msg":"token=leak123 password=pw456"}"#).unwrap();
+        fs::write(
+            logs.join("rcgui.log"),
+            r#"{"msg":"token=leak123 password=pw456"}"#,
+        )
+        .unwrap();
         fs::write(logs.join("rcgui.log.1"), "cookie: SID=old789\n").unwrap();
         let to = dir.join("out").join("logs.txt");
         let got = export_logs(&dir, &to).unwrap();
         let text = fs::read_to_string(&to).unwrap();
         for secret in ["leak123", "pw456", "old789"] {
-            assert!(!text.contains(secret), "导出的文件里还有明文：{secret}\n{text}");
+            assert!(
+                !text.contains(secret),
+                "导出的文件里还有明文：{secret}\n{text}"
+            );
         }
         assert_eq!(got.files, 2, "当前文件和历史文件都要带上：{text}");
         assert!(got.bytes > 0);

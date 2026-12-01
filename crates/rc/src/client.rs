@@ -87,7 +87,10 @@ mod error_body_tests {
     /// 非 JSON 正文（反代/网关的 HTML 错误页）也要留一点，不能只剩状态码。
     #[test]
     fn non_json_body_is_kept_and_flattened() {
-        assert_eq!(decode_error_body("404 page not found"), "404 page not found");
+        assert_eq!(
+            decode_error_body("404 page not found"),
+            "404 page not found"
+        );
         assert_eq!(decode_error_body("a\n  b\t c"), "a b c");
         let long = "x".repeat(5000);
         assert_eq!(decode_error_body(&long).chars().count(), 600);

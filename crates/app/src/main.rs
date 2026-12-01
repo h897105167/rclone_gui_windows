@@ -12878,8 +12878,16 @@ fn move_picker_to_cursor(w: &slint::Window) {
     let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
     let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
     // 先贴右/下边再兜左下界：窗口比屏幕还大时以屏幕左上为准
-    let x = if vw > 0 { cx.min(vx + vw - ww).max(vx) } else { cx };
-    let y = if vh > 0 { cy.min(vy + vh - wh).max(vy) } else { cy };
+    let x = if vw > 0 {
+        cx.min(vx + vw - ww).max(vx)
+    } else {
+        cx
+    };
+    let y = if vh > 0 {
+        cy.min(vy + vh - wh).max(vy)
+    } else {
+        cy
+    };
     w.set_position(slint::PhysicalPosition::new(x, y));
 }
 
