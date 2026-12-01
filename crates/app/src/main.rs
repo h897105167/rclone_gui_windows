@@ -6856,7 +6856,18 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                         .build()
                     {
                         Ok(rt) => rt,
-                        Err(_) => return,
+                        // 建不出运行时就直接 return 会让面板永远停在「加载中…」：
+                        // 前面已经把 FilesG.loading 置真，没人再复位它。
+                        // 这里自己收尾，并把原因同时留给日志和历史记录。
+                        Err(e) => {
+                            let why = format!("无法创建下载运行时：{e}");
+                            logging::event("error", "download", &why);
+                            let _ = ui2.upgrade_in_event_loop(|ui| {
+                                ui.global::<FilesG>().set_loading(false);
+                            });
+                            toast(&ui2, 2, rcgui_i18n::f("下载失败: {}", &[&(e)]));
+                            return;
+                        }
                     };
                     rt.block_on(async move {
                         let client = ctx2.rc.client().await;
@@ -7046,7 +7057,18 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                         .build()
                     {
                         Ok(rt) => rt,
-                        Err(_) => return,
+                        // 建不出运行时就直接 return 会让面板永远停在「加载中…」：
+                        // 前面已经把 FilesG.loading 置真，没人再复位它。
+                        // 这里自己收尾，并把原因同时留给日志和历史记录。
+                        Err(e) => {
+                            let why = format!("无法创建移动运行时：{e}");
+                            logging::event("error", "move", &why);
+                            let _ = ui2.upgrade_in_event_loop(|ui| {
+                                ui.global::<FilesG>().set_loading(false);
+                            });
+                            toast(&ui2, 2, rcgui_i18n::f("移动失败: {}", &[&(e)]));
+                            return;
+                        }
                     };
                     rt.block_on(async move {
                         let client = ctx2.rc.client().await;
@@ -7221,7 +7243,18 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                         .build()
                     {
                         Ok(rt) => rt,
-                        Err(_) => return,
+                        // 建不出运行时就直接 return 会让面板永远停在「加载中…」：
+                        // 前面已经把 FilesG.loading 置真，没人再复位它。
+                        // 这里自己收尾，并把原因同时留给日志和历史记录。
+                        Err(e) => {
+                            let why = format!("无法创建重命名运行时：{e}");
+                            logging::event("error", "rename", &why);
+                            let _ = ui2.upgrade_in_event_loop(|ui| {
+                                ui.global::<FilesG>().set_loading(false);
+                            });
+                            toast(&ui2, 2, rcgui_i18n::f("重命名失败: {}", &[&(e)]));
+                            return;
+                        }
                     };
                     rt.block_on(async move {
                         let client = ctx2.rc.client().await;
@@ -7303,7 +7336,18 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                         .build()
                     {
                         Ok(rt) => rt,
-                        Err(_) => return,
+                        // 建不出运行时就直接 return 会让面板永远停在「加载中…」：
+                        // 前面已经把 FilesG.loading 置真，没人再复位它。
+                        // 这里自己收尾，并把原因同时留给日志和历史记录。
+                        Err(e) => {
+                            let why = format!("无法创建复制运行时：{e}");
+                            logging::event("error", "copy", &why);
+                            let _ = ui2.upgrade_in_event_loop(|ui| {
+                                ui.global::<FilesG>().set_loading(false);
+                            });
+                            toast(&ui2, 2, rcgui_i18n::f("复制失败: {}", &[&(e)]));
+                            return;
+                        }
                     };
                     rt.block_on(async move {
                         let client = ctx2.rc.client().await;
