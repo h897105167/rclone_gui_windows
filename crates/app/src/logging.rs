@@ -136,6 +136,117 @@ fn numbered(path: &Path, n: usize) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// 导出时单次最多写这么多。日志本身最多 4 份 × 4 MiB，全带上是 16 MiB，
+/// 发给别人排障时太大；够用就好，超出部分在文件末尾注明。
+pub const EXPORT_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// 一次导出的结果，用来给用户写一句「导出了什么、到哪」。
+#[derive(Debug, Clone)]
+pub struct Exported {
+    /// 写出去的那个文件。
+    pub path: PathBuf,
+    /// 拼进去的日志文件个数（当前文件 + 轮转出来的历史文件）。
+    pub files: usize,
+    /// 实际写出的字节数。
+    pub bytes: usize,
+    /// 因为超过 [`EXPORT_MAX_BYTES`] 被截掉了尾巴。
+    pub clipped: bool,
+}
+
+/// 把日志目录下的所有日志拼成一个可直接发给别人的文本文件。
+///
+/// 每一段内容在写出前都会**再脱敏一遍**：日志写入时已经遮过一次，但导出是
+/// 最后一道闸门——用户会把这份文件贴到 issue 里，漏一次就收不回来。重复遮不会
+/// 改变已遮过的 `***`，所以这层没有代价。
+pub fn export_logs(data_dir: &Path, to: &Path) -> std::io::Result<Exported> {
+    let dir = log_dir(data_dir);
+    let mut names: Vec<std::ffi::OsString> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if !path.is_file() {
+                continue;
+            }
+            names.push(path.file_name().map(|n| n.to_os_string()).unwrap_or_default());
+        }
+    }
+    // 当前文件排最前，其余按名字（rcgui.log.1 / .2 / .3 天然有序）
+    names.sort_by(|a, b| {
+        let ka = sort_key(a.to_string_lossy().as_ref());
+        let kb = sort_key(b.to_string_lossy().as_ref());
+        ka.cmp(&kb)
+    });
+
+    let mut body = String::new();
+    let stamp = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    body.push_str(&format!("# RCGUI 日志导出\n# 时间: {stamp}\n# 来源: {}\n", dir.display()));
+    body.push_str("# 说明: 凭据、密码、token 与 URL 查询串已替换为 ***；每行是 JSON（ts/level/target/msg）。\n");
+
+    let mut files = 0usize;
+    let mut clipped = false;
+    for name in names {
+        let shown = name.to_string_lossy().to_string();
+        if shown.starts_with('.') {
+            continue;
+        }
+        let path = dir.join(&name);
+        let raw = fs::read(&path).unwrap_or_default();
+        if raw.is_empty() {
+            continue;
+        }
+        let budget = EXPORT_MAX_BYTES.saturating_sub(body.len());
+        if budget == 0 {
+            clipped = true;
+            break;
+        }
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let text = redact(&text);
+        body.push_str(&format!("\n===== {shown} =====\n"));
+        if text.len() <= budget {
+            body.push_str(&text);
+            if !text.ends_with('\n') {
+                body.push('\n');
+            }
+        } else {
+            // 按字符边界截，避免把一个 UTF-8 字符切成两半
+            let mut cut = budget;
+            while cut > 0 && !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            body.push_str(&text[..cut]);
+            body.push_str("\n（已截断：导出的日志超过上限）\n");
+            clipped = true;
+            files += 1;
+            break;
+        }
+        files += 1;
+    }
+
+    if let Some(parent) = to.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(to, body.as_bytes())?;
+    Ok(Exported {
+        path: to.to_path_buf(),
+        files,
+        bytes: body.len(),
+        clipped,
+    })
+}
+
+/// 排序键：当前 `rcgui.log` 排第一，`rcgui.log.N` 按 N 升序，其它文件名按字面。
+fn sort_key(name: &str) -> (u8, u32, String) {
+    if name == "rcgui.log" {
+        return (0, 0, String::new());
+    }
+    if let Some(rest) = name.strip_prefix("rcgui.log.") {
+        if let Ok(n) = rest.parse::<u32>() {
+            return (1, n, String::new());
+        }
+    }
+    (2, 0, name.to_string())
+}
+
 /// 会被脱敏的键名（小写比较，按前缀匹配到分隔符为止）。
 const SECRET_KEYS: &[&str] = &[
     "pass",
@@ -152,6 +263,8 @@ const SECRET_KEYS: &[&str] = &[
     "authorization",
     "auth",
     "credential",
+    "cookie",
+    "set-cookie",
 ];
 
 /// 键名本身不含秘密值的键，但它们的值可能是凭据（用户名不是秘密，密码才是；
@@ -261,6 +374,11 @@ fn mask_key_values(text: &str) -> String {
                     if let Some(end) = scheme_credential_end(key, &bytes, vend, masked_end) {
                         masked_end = end;
                     }
+                    if matches!(key, "cookie" | "set-cookie") {
+                        if let Some(end) = cookie_rest_end(&bytes, vend) {
+                            masked_end = end;
+                        }
+                    }
                     out.push_str("***");
                 }
                 i = masked_end;
@@ -341,6 +459,23 @@ fn value_end(raw: &[char], start: usize) -> (usize, bool) {
     (j, j > vstart)
 }
 
+/// `Cookie: a=1; b=2` 这类头的结尾：一路遮到行尾或 JSON 字符串结束。
+///
+/// 键值规则只遮第一个词，而 cookie 是一条头里塞了多组凭据（`SID=...; CSRF=...`），
+/// 遮一半等于没遮。cookie 的取值对排障没有意义，整段换掉最省事。
+fn cookie_rest_end(raw: &[char], vend: usize) -> Option<usize> {
+    let mut j = vend;
+    // 日志每行是 JSON，`"` 一定是外层字符串的收尾，不能越过它
+    while j < raw.len() && !matches!(raw[j], '\n' | '\r' | '"') {
+        j += 1;
+    }
+    if j > vend {
+        Some(j)
+    } else {
+        None
+    }
+}
+
 /// `Authorization: Bearer <token>` 这种两段式凭据：方案名后面那个词也要遮。
 ///
 /// 返回要一起遮掉的结尾下标；键不是认证头、或值不是已知方案名时返回 None。
@@ -413,6 +548,47 @@ mod tests {
         assert!(!out.contains("abcdef"), "{out}");
         assert!(!out.contains("xyz123"), "{out}");
         assert!(!out.contains("zzz"), "{out}");
+    }
+
+    #[test]
+    fn masks_whole_cookie_header() {
+        let out = redact(r#"Cookie: SID=abc123; CSRF=def456; theme=dark"#);
+        for secret in ["abc123", "def456"] {
+            assert!(!out.contains(secret), "{out}");
+        }
+        assert!(out.contains("***"), "{out}");
+    }
+
+    #[test]
+    fn cookie_stops_at_json_quote() {
+        // 日志每行是 JSON，遮到 \" 就该停，不能把后面的字段吃掉
+        let out = redact(r#"{"set-cookie":"SID=abc123","target":"files"}"#);
+        assert!(!out.contains("abc123"), "{out}");
+        assert!(out.contains("target"), "后面的字段要留着：{out}");
+    }
+
+    #[test]
+    fn export_writes_redacted_copy() {
+        let dir = std::env::temp_dir().join(format!("rcgui-export-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let logs = log_dir(&dir);
+        fs::create_dir_all(&logs).unwrap();
+        // 写入时不经过 event()，故意留一条明文，验证导出这一层自己会遮
+        fs::write(logs.join("rcgui.log"), r#"{"msg":"token=leak123 password=pw456"}"#).unwrap();
+        fs::write(logs.join("rcgui.log.1"), "cookie: SID=old789\n").unwrap();
+        let to = dir.join("out").join("logs.txt");
+        let got = export_logs(&dir, &to).unwrap();
+        let text = fs::read_to_string(&to).unwrap();
+        for secret in ["leak123", "pw456", "old789"] {
+            assert!(!text.contains(secret), "导出的文件里还有明文：{secret}\n{text}");
+        }
+        assert_eq!(got.files, 2, "当前文件和历史文件都要带上：{text}");
+        assert!(got.bytes > 0);
+        // 当前文件排在历史文件前面
+        let cur = text.find("===== rcgui.log =====").unwrap();
+        let old = text.find("===== rcgui.log.1 =====").unwrap();
+        assert!(cur < old, "rcgui.log 应排在最前：{text}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

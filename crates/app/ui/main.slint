@@ -6123,6 +6123,12 @@ component SettingsView inherits Rectangle {
                         color: ThemeG.text-dim;
                         wrap: word-wrap;
                     }
+                    Text {
+                        text: @tr("导出日志会把当前与历史日志拼成一个文本文件，密码、token、Cookie 与链接里的口令已替换为 ***。发给别人排障前请自己再过一眼。");
+                        font-size: 12px;
+                        color: ThemeG.text-dim;
+                        wrap: word-wrap;
+                    }
                     HorizontalLayout {
                         spacing: 8px;
                         height: 32px;
@@ -6131,6 +6137,11 @@ component SettingsView inherits Rectangle {
                             primary: true;
                             disabled: MaintenanceG.busy;
                             clicked => { root.maintenance-action("diagnostics", ""); }
+                        }
+                        PillBtn {
+                            label: @tr("导出日志");
+                            disabled: MaintenanceG.busy;
+                            clicked => { root.maintenance-action("export-logs", ""); }
                         }
                         Text {
                             text: MaintenanceG.diagnostics-status;

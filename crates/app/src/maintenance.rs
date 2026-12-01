@@ -537,6 +537,7 @@ pub async fn handle(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, action: &str, id: &st
         "sync-auto" => sync_auto(ctx, &ui, id).await,
         "sync-delete" => sync_delete(ctx, &ui, id).await,
         "diagnostics" => diagnostics(ctx, &ui).await,
+        "export-logs" => export_logs_dialog(&ui).await,
         other => {
             // 界面与会话之间只靠字符串约定；不认识的名字别静默吞掉。
             set_core_status(&ui, f("未知的维护动作：{}", &[&other]));
@@ -2149,6 +2150,55 @@ async fn diagnostics(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
         }
         Err(e) => set_diagnostics_status(ui, f("生成诊断失败：{}", &[&e])),
     }
+}
+
+/// 「导出日志」按钮：让用户选存到哪，把这台机器上的全部日志拼成一篇文章写过去。
+///
+/// 脱敏发生在 [`crate::logging::export_logs`] 里，不在这里——导出和遮是一件事，
+/// 分开写迟早会有人只调用一半。
+async fn export_logs_dialog(ui: &Weak<MainWindow>) {
+    set_diagnostics_status(ui, t("正在导出日志…"));
+    let data = crate::config::data_dir();
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let suggested = format!("rcgui-logs-{stamp}.txt");
+    let mut dlg = rfd::FileDialog::new()
+        .add_filter(t("文本文件"), &["txt"])
+        .set_file_name(suggested.as_str())
+        .set_title(t("导出日志"));
+    // 定位到日志目录，用户想先看看有什么文件也是这个目录
+    let dir = crate::logging::log_dir(&data);
+    if dir.is_dir() {
+        dlg = dlg.set_directory(&dir);
+    }
+    let Some(to) = dlg.save_file() else {
+        set_diagnostics_status(ui, t("已取消导出"));
+        return;
+    };
+    // 拼文件可能要读十几兆，别卡住界面
+    let to2 = to.clone();
+    let joined =
+        tokio::task::spawn_blocking(move || crate::logging::export_logs(&data, &to2)).await;
+    let shown = to.display().to_string();
+    let text = match joined {
+        Ok(Ok(got)) => {
+            crate::logging::event("info", "maintenance", &format!("导出日志：{shown}"));
+            let size = got.bytes / 1024;
+            if got.clipped {
+                f(
+                    "已导出 {} 个日志文件（{} KiB）：{}（超过大小上限，只保留了开头部分）",
+                    &[&(got.files), &(size), &(shown)],
+                )
+            } else {
+                f(
+                    "已导出 {} 个日志文件（{} KiB）：{}",
+                    &[&(got.files), &(size), &(shown)],
+                )
+            }
+        }
+        Ok(Err(e)) => f("导出日志失败：{}", &[&e]),
+        Err(e) => f("导出日志失败：{}", &[&e]),
+    };
+    set_diagnostics_status(ui, text);
 }
 
 // ───────────────────────────── 内核值守 ─────────────────────────────

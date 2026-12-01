@@ -1509,3 +1509,9 @@ msgstr "Registered, but points to another location: {} (re-register after moving
 
 msgid "注册表项存在但不完整，建议移除后重新注册"
 msgstr "The registry entry exists but is incomplete; remove it and register again"
+
+msgid "导出日志"
+msgstr "Export logs"
+
+msgid "导出日志会把当前与历史日志拼成一个文本文件，密码、token、Cookie 与链接里的口令已替换为 ***。发给别人排障前请自己再过一眼。"
+msgstr "Exporting logs joins the current and older log files into one text file. Passwords, tokens, cookies and credentials inside links are already replaced with ***, but give it a quick look before sending it to anyone."
