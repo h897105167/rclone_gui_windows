@@ -236,6 +236,8 @@ export struct TaskRow {
     speed: string,
     progress: string,
     done: bool,
+    /// 失败原因（rclone 记的原文）。空串表示这一行没有出错。
+    detail: string,
 }
 /// 一条历史消息（toast 的留档）。
 export struct LogRow {
@@ -4335,7 +4337,14 @@ component TransfersView inherits Rectangle {
                                         }
                                     }
                                 }
-                                Text { text: t.status; width: 90px; horizontal-alignment: left; font-size: 12px; color: t.status == @tr("运行中") ? ThemeG.accent : (t.status == @tr("失败") ? ThemeG.err : ThemeG.text-dim); vertical-alignment: center; }
+                                // 失败原因只在悬停提示里展开：原文可能长达几百字，
+                                // 直接铺进表格会把整行撑变形。
+                                Rectangle {
+                                    width: 90px;
+                                    clip: true;
+                                    Text { text: t.status; width: parent.width; horizontal-alignment: left; font-size: 12px; color: t.status == @tr("运行中") ? ThemeG.accent : (t.status == @tr("失败") ? ThemeG.err : ThemeG.text-dim); vertical-alignment: center; overflow: elide; }
+                                    if t.detail != "" : Tooltip { text: @markdown("\{t.detail}"); }
+                                }
                                 Text { text: t.duration; width: 100px; horizontal-alignment: left; font-size: 12px; color: ThemeG.text-dim; vertical-alignment: center; }
                                 Text { text: t.speed; width: 100px; horizontal-alignment: left; font-size: 12px; color: ThemeG.accent; vertical-alignment: center; }
                                 // 进度：rclone 只对「正在传输」的文件给百分比，已完成行固定 100%

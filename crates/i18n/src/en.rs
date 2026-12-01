@@ -246,6 +246,7 @@ pub static EN: &[(&str, &str)] = &[
     ("以管理员身份重启失败（错误码 {}，可能是取消了 UAC 提示）", "Restart as administrator failed (error code {}, the UAC prompt may have been cancelled)"),
     ("任务 #{} 已停止", "Task #{} stopped"),
     ("会覆盖的程序设置：{}", "Program settings that will be overwritten: {}"),
+    ("传输失败: {}（{}）", "Transfer failed: {} ({})"),
     ("作用域 {}", "Scope {}"),
     ("例如 winget-mirror", "e.g. winget-mirror"),
     ("保存", "Save"),

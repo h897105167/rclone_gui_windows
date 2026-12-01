@@ -466,6 +466,9 @@ struct Ctx {
     /// 上次完整重建时正在传的 (job, 文件名)。与当前集合不同就说明要重取 core/transferred；
     /// None = 还没建过快照（轮询第一跳 t=1 先进快路径，必须能区分「空任务」和「还没查过」）。
     tasks_live: Arc<std::sync::Mutex<Option<std::collections::HashSet<(String, String)>>>>,
+    /// 已经报过的失败行（`job|文件名`）。完成列表每 10 s 重建一次，
+    /// 不去重就会把同一条 500 每分钟往历史记录和日志里重复写六遍。
+    failed_reported: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// 维护页的后端：rclone 内核自启、插件商店、备份、同步调度、应用更新
     maint: Arc<maintenance::Maintenance>,
     /// 新建远程时的类型清单。界面只拿到显示名，真实 id 与落盘用的 backend
@@ -576,6 +579,51 @@ impl Drop for FilesBusyGuard {
     fn drop(&mut self) {
         self.set(false);
     }
+}
+
+/// 把「远程一个文件」下载到「本地一个路径」，在独立线程里跑完。
+///
+/// 必须离开命令循环：`copyfile` 要等整个文件传完才返回，而命令循环是一条串行
+/// 流水线。在循环里 await，几 GB 的传输期间轮询、切页、取消全部停摆，
+/// 界面上就是「一直冻结在传输过程」。
+///
+/// 失败原因会被 toast 进历史记录并落进日志（toast 的 kind=2 分支负责写文件）。
+fn download_one_into(
+    ctx: Arc<Ctx>,
+    ui: Weak<MainWindow>,
+    src_fs: String,
+    src_path: String,
+    local: PathBuf,
+) {
+    std::thread::spawn(move || {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                logging::event("error", "download", &format!("无法创建下载运行时：{e}"));
+                toast(&ui, 2, rcgui_i18n::f("下载失败: {}", &[&(e)]));
+                return;
+            }
+        };
+        rt.block_on(async move {
+            let dst_name = local
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            // 目录部分为空时（相对路径）退回当前目录，别拼出空 FS 名
+            let dir = local.parent().unwrap_or(Path::new("."));
+            let client = ctx.rc.client().await;
+            let res = client
+                .copyfile(&src_fs, &src_path, &local_fs(dir), &dst_name)
+                .await;
+            match res {
+                Ok(_) => toast(&ui, 1, rcgui_i18n::f("已下载到 {}", &[&(local.display())])),
+                Err(e) => toast(&ui, 2, rcgui_i18n::f("下载失败: {}", &[&(e)])),
+            }
+        });
+    });
 }
 
 // ---------------- 工具 ----------------
@@ -1925,6 +1973,9 @@ struct TItem {
     bytes: f64,
     size: f64,
     what: String,
+    /// rclone 记下的失败原因（空串 = 这条传输成功了）。
+    /// 上游 500、直链取不到这类错误只出现在这里，不读它就会把失败画成「已完成 100%」。
+    error: String,
 }
 
 /// 由 core/transferred 单项推断任务操作标签。
@@ -2017,6 +2068,12 @@ async fn build_tasks(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
+            // rclone 把失败原因写在 error 里；空串表示这一条传成功了。
+            let error = it
+                .get("error")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
             tmap.insert(
                 group,
                 TItem {
@@ -2026,6 +2083,7 @@ async fn build_tasks(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
                     bytes,
                     size,
                     what,
+                    error,
                 },
             );
         }
@@ -2049,6 +2107,7 @@ async fn build_tasks(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>) {
 
     // 已完成的任务；`live` 里还在传的条目跳过，免得同一个文件在列表里出现两次
     let done_rows = done_task_rows(&tmap, &live, &serves, &hints);
+    report_task_failures(ctx, ui, &tmap);
     // 快路径（`refresh_tasks_fast`）复用这两份快照：已完成行原样写回，运行集合用来判断
     // 「还是同一批任务在跑」还是「有文件开始/传完，必须重取 core/transferred」。
     ctx.tasks_done.lock().unwrap().clone_from(&done_rows);
@@ -2082,6 +2141,7 @@ fn running_task_rows(
             bytes: 1.0,
             size: t.size,
             what: String::new(),
+            error: String::new(),
         };
         let op = task_op(&probe, hints.lookup(&probe.src, &probe.name));
         let remote = remote_name_of(&probe.dst)
@@ -2099,6 +2159,8 @@ fn running_task_rows(
             speed: fmt_speed(t.speed).into(),
             progress: fmt_percent(t.size, t.percentage).into(),
             done: false,
+            // 还在传的行不会带 error：rclone 只在传完之后才把失败原因记进 transferred。
+            detail: String::new().into(),
         });
     }
     (rows, live)
@@ -2126,20 +2188,67 @@ fn done_task_rows(
 
         let svc = match_serve_for_task(serves, &it.src, &it.dst);
 
+        // rclone 的 transferred 里，失败的条目照样在：bytes 停在断点、error 写明原因。
+        // 不看 error 就会把一次 500 画成「已完成 100%」，用户完全看不出文件没下来。
+        let failed = !it.error.is_empty();
+        let progress = if failed {
+            fmt_percent(it.size, if it.size > 0.0 { it.bytes / it.size * 100.0 } else { 0.0 })
+        } else {
+            "100%".to_string()
+        };
         rows.push(TaskRow {
             id: job_id_of(group),
             op: op.into(),
             remote: remote.into(),
             path: it.name.clone().into(),
             svc: svc.into(),
-            status: rcgui_i18n::t("已完成").into(),
+            status: if failed {
+                rcgui_i18n::t("失败").into()
+            } else {
+                rcgui_i18n::t("已完成").into()
+            },
             duration: "—".into(),
             speed: "—".into(),
-            progress: "100%".into(),
+            progress: progress.into(),
             done: true,
+            detail: it.error.clone().into(),
         });
     }
     rows
+}
+
+/// 把 rclone 记账里的失败原因送进「历史记录」与日志文件。
+///
+/// 为什么不能只靠调用方的 toast：`copyfile` / `sync_copy` 这类 RC 调用是异步的，
+/// HTTP 立刻返回 `{}`，真正的失败几分钟后才写进 core/transferred 的 `error` 里，
+/// 那时发起下载的代码早就走完了，没有任何地方会看见这条错误。
+/// 同一个 (job, 文件名) 只报一次：完成列表每 10 s 重建一次，不去重会把同一条
+/// 500 报文每分钟重复写六遍，日志里全是噪声。
+fn report_task_failures(
+    ctx: &Arc<Ctx>,
+    ui: &Weak<MainWindow>,
+    tmap: &std::collections::HashMap<String, TItem>,
+) {
+    let mut seen = ctx.failed_reported.lock().unwrap();
+    let mut fresh: Vec<String> = Vec::new();
+    // 这一轮还在失败的 key：用来把已经恢复/被清掉的旧记录丢掉，
+    // 否则用户重试成功后又失败一次，反而被当成「报过了」而静音。
+    let mut still: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (group, it) in tmap {
+        if it.error.is_empty() {
+            continue;
+        }
+        let key = format!("{group}|{}", it.name);
+        still.insert(key.clone());
+        if seen.insert(key) {
+            fresh.push(rcgui_i18n::f("传输失败: {}（{}）", &[&(it.name), &(it.error)]));
+        }
+    }
+    seen.retain(|k| still.contains(k));
+    drop(seen);
+    for msg in fresh {
+        toast(ui, 2, msg);
+    }
 }
 
 /// 顶部那两个总速（上行/下行）。两档刷新都要更新，抽出来免得各写一遍。
@@ -2164,11 +2273,14 @@ fn publish_speeds(ui: &Weak<MainWindow>, transferring: &[rcgui_rc::Transferring]
 
 /// 排序 + 搜索过滤 + 写进界面，两档刷新共用的最后一步。
 fn publish_task_rows(ui: &Weak<MainWindow>, hide_done: bool, filter: &str, mut rows: Vec<TaskRow>) {
+    // 失败的行不算「已完成」：用户勾这一项正是为了在长队列里捞没成功的那些，
+    // 把它们一起藏掉等于把问题藏起来。判据是 detail 非空（只有失败才会写它）。
+    let settled = |t: &TaskRow| t.done && t.detail.is_empty();
     if hide_done {
-        rows.retain(|t| !t.done);
+        rows.retain(|t| !settled(t));
     }
-    // 运行中的排在前面；同一状态里新任务在前（id 大 = 后提交）
-    rows.sort_by(|a, b| a.done.cmp(&b.done).then(b.id.cmp(&a.id)));
+    // 运行中的排在前面，失败紧随其后；同一档里新任务在前（id 大 = 后提交）
+    rows.sort_by(|a, b| settled(a).cmp(&settled(b)).then(b.id.cmp(&a.id)));
     // 任务搜索过滤（匹配 标签/远程/路径/服务/状态）
     if !filter.is_empty() {
         rows.retain(|t| {
@@ -2177,6 +2289,7 @@ fn publish_task_rows(ui: &Weak<MainWindow>, hide_done: bool, filter: &str, mut r
                 || t.path.as_str().to_lowercase().contains(filter)
                 || t.svc.as_str().to_lowercase().contains(filter)
                 || t.status.as_str().contains(filter)
+                || t.detail.as_str().to_lowercase().contains(filter)
         });
     }
 
@@ -4105,6 +4218,7 @@ fn main() {
         op_hints: Arc::new(std::sync::Mutex::new(OpHints::default())),
         tasks_done: Arc::new(std::sync::Mutex::new(Vec::new())),
         tasks_live: Arc::new(std::sync::Mutex::new(None)),
+        failed_reported: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         maint: Arc::new(maintenance::Maintenance::new()),
         // 类型清单在第一次打开「新建远程」时才填满；没有它时保存会提示重开编辑器。
         type_choices: Arc::new(std::sync::Mutex::new(TypeChoices::default())),
@@ -6803,25 +6917,15 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 toast(ui, 2, msg);
                 return false;
             }
-            // 「另存为」里用户可能改了文件名，必须按最终选择落盘
-            let dst_name = local
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| name.clone());
-            let client = ctx.rc.client().await;
-            let fs = local_fs(local.parent().unwrap_or(Path::new(".")));
-            let res = client
-                .copyfile(
-                    &format!("{remote}:"),
-                    &join_path(&path, &name),
-                    &fs,
-                    &dst_name,
-                )
-                .await;
-            match res {
-                Ok(_) => toast(ui, 1, rcgui_i18n::f("已下载到 {}", &[&(local.display())])),
-                Err(e) => toast(ui, 2, rcgui_i18n::f("下载失败: {}", &[&(e)])),
-            }
+            // 「另存为」里用户可能改了文件名，落盘名由被调用的下载函数自己从 local 取。
+            // 交给后台线程：命令循环是串行的，在这里 await 会把整个界面堵到传完。
+            download_one_into(
+                ctx.clone(),
+                ui.clone(),
+                format!("{remote}:"),
+                join_path(&path, &name),
+                local,
+            );
             false
         }
         Cmd::FilesDownloadToDir { name, dir, is_dir } => {
@@ -6885,24 +6989,14 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             }
             // 文件：文件夹选择器没有原生「是否覆盖」确认，同名时自动加序号
             let local = unique_local_path(&dir, &name);
-            let dst_name = local
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| name.clone());
-            let client = ctx.rc.client().await;
-            let fs = local_fs(local.parent().unwrap_or(Path::new(".")));
-            let res = client
-                .copyfile(
-                    &format!("{remote}:"),
-                    &join_path(&path, &name),
-                    &fs,
-                    &dst_name,
-                )
-                .await;
-            match res {
-                Ok(_) => toast(ui, 1, rcgui_i18n::f("已下载到 {}", &[&(local.display())])),
-                Err(e) => toast(ui, 2, rcgui_i18n::f("下载失败: {}", &[&(e)])),
-            }
+            // 与「另存为」同一条通路，同样交给后台线程，不阻塞命令循环。
+            download_one_into(
+                ctx.clone(),
+                ui.clone(),
+                format!("{remote}:"),
+                join_path(&path, &name),
+                local,
+            );
             false
         }
         Cmd::FilesMoveList { path, seq } => {
@@ -7686,7 +7780,10 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             let ctx2 = ctx.clone();
             let ui2 = ui.clone();
             std::thread::spawn(move || {
-                let _busy = FilesBusyGuard::new(&ui2, FilesBusy::Files);
+                // 忙态只罩住「准备」这一小段，搬运开始前就放开。
+                // 一批文件可能要传十几分钟，期间把面板钉在「处理中…」上，
+                // 用户只会以为程序卡死；真正的传输进度在「传输」页的任务表里。
+                let busy = FilesBusyGuard::new(&ui2, FilesBusy::Files);
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -7698,6 +7795,7 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                         return;
                     }
                 };
+                drop(busy);
                 rt.block_on(async move {
                     let client = ctx2.rc.client().await;
                     let fs = format!("{remote}:");
@@ -7738,7 +7836,6 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                             Err(e) => failed.push(format!("{name}: {e}")),
                         }
                     }
-                    drop(_busy);
                     if failed.is_empty() {
                         toast(
                             &ui2,
@@ -7980,7 +8077,9 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 // 才覆盖「运行时建不起来就 return」这条没有提示的出口。
                 // 大目录可能很久：专用线程 + current_thread 运行时
                 std::thread::spawn(move || {
-                    let _busy = FilesBusyGuard::new(&ui2, FilesBusy::Local);
+                    // 与批量下载同理：忙态只罩准备阶段。
+                    // 递归上传一个几百 MB 的目录要跑很久，期间锁住面板会让用户以为卡死。
+                    let busy = FilesBusyGuard::new(&ui2, FilesBusy::Local);
                     let rt = match tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -7992,6 +8091,7 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                             return;
                         }
                     };
+                    drop(busy);
                     rt.block_on(async move {
                         let client = ctx2.rc.client().await;
                         let res = client.sync_copy(&src_fs, &dst_fs, true).await;
