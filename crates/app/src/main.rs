@@ -536,6 +536,48 @@ impl Drop for BusyGuard {
     }
 }
 
+/// 文件页 / 本地页「传输进行中」守卫：置位后由 Drop 复位。
+///
+/// 传输路径里有几个提前出口是**真的会走到**的：后台线程建 tokio 运行时失败
+/// 就直接 `return`（`ts` 线程里没地方报错，也没人记得复位）。漏一次的表现是
+/// 文件面板一直停在「传输中」——按钮全灰、列表不刷新，看着像程序卡死，
+/// 只能重启进程。把它交给 Drop，任何出口都会复位。
+struct FilesBusyGuard {
+    ui: Weak<MainWindow>,
+    which: FilesBusy,
+}
+
+#[derive(Clone, Copy)]
+enum FilesBusy {
+    Files,
+    Local,
+}
+
+impl FilesBusyGuard {
+    fn new(ui: &Weak<MainWindow>, which: FilesBusy) -> Self {
+        let g = Self {
+            ui: ui.clone(),
+            which,
+        };
+        g.set(true);
+        g
+    }
+
+    fn set(&self, on: bool) {
+        let which = self.which;
+        let _ = self.ui.upgrade_in_event_loop(move |ui| match which {
+            FilesBusy::Files => ui.global::<FilesG>().set_busy(on),
+            FilesBusy::Local => ui.global::<LocalG>().set_busy(on),
+        });
+    }
+}
+
+impl Drop for FilesBusyGuard {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
 // ---------------- 工具 ----------------
 
 /// 设置远程页「忙碌」指示（驱动侧边栏与工具条 spinner）。
@@ -610,6 +652,13 @@ fn toast_ui(ui: &MainWindow, kind: i32, msg: impl Into<String>) {
     } else {
         msg.into()
     };
+    // 失败必须同时落到日志文件，而不只是界面里的历史记录。
+    // 历史只在进程活着时存在：用户遇到「下载失败」再来反馈时，进程多半已经重启，
+    // 那条报错就再也找不回来了。成功/中性提示不写日志，否则一次批量传输会把
+    // 4 MiB 的日志滚掉好几轮，真正的原因反而被挤出去。
+    if kind == 2 {
+        logging::event("warn", "ui", &msg);
+    }
     push_log_history(ui, kind, &msg);
     ui.global::<ToastG>().set_kind(kind);
     ui.global::<ToastG>().set_msg(msg.into());
@@ -3463,9 +3512,9 @@ async fn remote_delete_into(
     items: Vec<(String, bool)>,
 ) -> bool {
     let epoch = ctx.rc.epoch();
-    let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_busy(true));
+    let _busy = FilesBusyGuard::new(&ui, FilesBusy::Files);
     let res = remote_ops::delete(ctx, remote, &dir, &items).await;
-    let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_busy(false));
+    drop(_busy);
     let d = match res {
         Ok(d) => d,
         Err(e) => {
@@ -3648,7 +3697,7 @@ async fn native_upload_paths(
     // 走了「0 字节 × teldrive」豁免重传的文件数：要在汇总提示里注明
     let mut checksum_skips = 0usize;
     let mut failed: Vec<String> = Vec::new();
-    let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_busy(true));
+    let _busy = FilesBusyGuard::new(&ui, FilesBusy::Files);
     for p in paths {
         let base = p
             .file_name()
@@ -3708,7 +3757,7 @@ async fn native_upload_paths(
             Err(e) => failed.push(format!("{base}: {e}")),
         }
     }
-    let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_busy(false));
+    drop(_busy);
     if ok > 0 {
         let _ = Box::pin(handle_cmd(ctx, ui, Cmd::FilesRefresh { seq: -1 })).await;
     }
@@ -3765,15 +3814,11 @@ async fn remote_upload_into(
     paths: Vec<PathBuf>,
     gui_path: &str,
 ) -> bool {
-    let _ = ui.upgrade_in_event_loop(|ui| {
-        ui.global::<FilesG>().set_busy(true);
-        ui.global::<LocalG>().set_busy(true);
-    });
+    let _busy_files = FilesBusyGuard::new(&ui, FilesBusy::Files);
+    let _busy_local = FilesBusyGuard::new(&ui, FilesBusy::Local);
     let res = remote_ops::upload_paths(&ctx, remote, gui_path, &paths).await;
-    let _ = ui.upgrade_in_event_loop(|ui| {
-        ui.global::<FilesG>().set_busy(false);
-        ui.global::<LocalG>().set_busy(false);
-    });
+    drop(_busy_files);
+    drop(_busy_local);
     let up = match res {
         Ok(up) => up,
         Err(e) => {
@@ -4139,6 +4184,10 @@ fn main() {
     // 可见性标志要在 ctx 被移交给 wire_callbacks 之前取出来
     let visible_flag = ctx.visible.clone();
     wire_callbacks(&ui, ctx, tx.clone(), search_debounce.clone());
+
+    // 右键上传的目标选择器：独立窗口，提前建好并接线，省掉每次右键时的初始化等待。
+    // 创建必须在事件循环开始前、界面线程上进行。
+    init_upload_picker(&ui, tx.clone());
 
     // 窗口可见性采样（UI 线程）：后台轮询据此暂停/恢复。
     //
@@ -7376,7 +7425,6 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             shell_upload_store(paths);
             let n = SHELL_UPLOAD.lock().map(|g| g.len()).unwrap_or(0) as i32;
             let _ = ui.upgrade_in_event_loop(move |ui| {
-                show_main_window(&ui);
                 let g = ui.global::<LocalG>();
                 g.set_up_external(true);
                 g.set_up_count(n);
@@ -7404,8 +7452,9 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 }
                 g.set_up_remote_idx(idx);
                 g.set_up_remotes(ModelRc::from(Rc::new(VecModel::from(list))));
-                // 打开目标选择对话框（根层级 public function，Rust 侧可达）
-                let _ = ui.invoke_open_ext_upload();
+                // 只显示目标选择器：主窗口可能正藏在托盘里，右键上传不该把它唤起，
+                // 也不该动它的位置。选择器自己定位到鼠标处。
+                open_upload_picker(&ui);
             });
             // 从所选远程的根目录列出子目录（seq 已推进，迟到结果按 seq 丢弃）
             let seq = read_ui(ui, |ui| ui.global::<LocalG>().get_up_seq())
@@ -7425,7 +7474,11 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
         Cmd::ShellUploadTo { remote, dest } => {
             // 右键上传确认：把会话里的路径整批交出去，会话用完即清。
             let paths = shell_upload_take();
-            let _ = ui.upgrade_in_event_loop(|ui| ui.global::<LocalG>().set_up_external(false));
+            let _ = ui.upgrade_in_event_loop(|ui| {
+                ui.global::<LocalG>().set_up_external(false);
+                // 确认也可能来自托盘或 IPC，不一定是选择器自己点的，这里统一收起
+                hide_upload_picker();
+            });
             if paths.is_empty() {
                 return false;
             }
@@ -7460,7 +7513,10 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
         }
         Cmd::ShellUploadCancel => {
             shell_upload_take();
-            let _ = ui.upgrade_in_event_loop(|ui| ui.global::<LocalG>().set_up_external(false));
+            let _ = ui.upgrade_in_event_loop(|ui| {
+                ui.global::<LocalG>().set_up_external(false);
+                hide_upload_picker();
+            });
             false
         }
         Cmd::ShellMenuRegister => {
@@ -7583,16 +7639,20 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 return false;
             }
             let total = items.len();
-            let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_busy(true));
             let ctx2 = ctx.clone();
             let ui2 = ui.clone();
             std::thread::spawn(move || {
+                let _busy = FilesBusyGuard::new(&ui2, FilesBusy::Files);
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
                     Ok(rt) => rt,
-                    Err(_) => return,
+                    Err(e) => {
+                        logging::event("error", "download", &format!("无法创建下载运行时：{e}"));
+                        toast(&ui2, 2, rcgui_i18n::f("下载失败: {}", &[&(e)]));
+                        return;
+                    }
                 };
                 rt.block_on(async move {
                     let client = ctx2.rc.client().await;
@@ -7634,7 +7694,7 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                             Err(e) => failed.push(format!("{name}: {e}")),
                         }
                     }
-                    let _ = ui2.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_busy(false));
+                    drop(_busy);
                     if failed.is_empty() {
                         toast(
                             &ui2,
@@ -7694,7 +7754,7 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             }
             let fs = format!("{remote}:");
             let total = items.len();
-            let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_busy(true));
+            let _busy = FilesBusyGuard::new(&ui, FilesBusy::Files);
             let mut ok = 0usize;
             let mut failed: Vec<String> = Vec::new();
             for (name, is_dir) in &items {
@@ -7709,7 +7769,7 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                     Err(e) => failed.push(format!("{name}: {e}")),
                 }
             }
-            let _ = ui.upgrade_in_event_loop(|ui| ui.global::<FilesG>().set_busy(false));
+            drop(_busy);
             // 刷新会重建 entries 并清空勾选（此时仍留在多选模式，方便继续操作）
             let _ = Box::pin(handle_cmd(ctx, ui, Cmd::FilesRefresh { seq: -1 })).await;
             if failed.is_empty() {
@@ -7869,24 +7929,28 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 let cand = unique_dir_name(&name, &existing);
                 let dst_fs = format!("{remote}:{}", join_path(&path, &cand));
                 let src_fs = local_fs(&src);
-                let _ = ui.upgrade_in_event_loop(|ui| ui.global::<LocalG>().set_busy(true));
                 toast(ui, 0, rcgui_i18n::f("正在上传文件夹 {}…", &[&(name)]));
                 let ctx2 = ctx.clone();
                 let ui2 = ui.clone();
+                // 守卫必须建在**线程里**：置位在这里，复位在那里，
+                // 才覆盖「运行时建不起来就 return」这条没有提示的出口。
                 // 大目录可能很久：专用线程 + current_thread 运行时
                 std::thread::spawn(move || {
+                    let _busy = FilesBusyGuard::new(&ui2, FilesBusy::Local);
                     let rt = match tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                     {
                         Ok(rt) => rt,
-                        Err(_) => return,
+                        Err(e) => {
+                            logging::event("error", "upload", &format!("无法创建上传运行时：{e}"));
+                            toast(&ui2, 2, rcgui_i18n::f("上传失败: {}", &[&(e)]));
+                            return;
+                        }
                     };
                     rt.block_on(async move {
                         let client = ctx2.rc.client().await;
                         let res = client.sync_copy(&src_fs, &dst_fs, true).await;
-                        let _ =
-                            ui2.upgrade_in_event_loop(|ui| ui.global::<LocalG>().set_busy(false));
                         match res {
                             Ok(_) => {
                                 let _ = Box::pin(handle_cmd(
@@ -7906,9 +7970,9 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             let cand = unique_file_name(&name, &existing);
             let dst_fs = format!("{remote}:{path}");
             let src_fs = local_fs(src.parent().unwrap_or(Path::new(".")));
-            let _ = ui.upgrade_in_event_loop(|ui| ui.global::<LocalG>().set_busy(true));
+            let _busy = FilesBusyGuard::new(ui, FilesBusy::Local);
             let res = copy_file_upload(&client, &src_fs, &name, &dst_fs, &cand, &src).await;
-            let _ = ui.upgrade_in_event_loop(|ui| ui.global::<LocalG>().set_busy(false));
+            drop(_busy);
             match res {
                 Ok(skipped) => {
                     let _ = Box::pin(handle_cmd(ctx, ui, Cmd::FilesRefresh { seq: -1 })).await;
@@ -8043,8 +8107,11 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                 ui_files_pos(ui).await.0
             };
             if remote.is_empty() {
-                let _ = ui.upgrade_in_event_loop(move |ui| {
+                let _ = ui.upgrade_in_event_loop(|ui| {
                     ui.global::<LocalG>().set_up_busy(false);
+                    // 没有可用的远程时不会再有回程命令，这里必须自己把状态推过去，
+                    // 否则选择器会停在「加载中」不动。
+                    push_picker_state(&ui);
                 });
                 return false;
             }
@@ -8080,6 +8147,9 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                     Ok(Err(e)) => toast_ui(&ui, 2, rcgui_i18n::f("读取远程目录失败: {}", &[&(e)])),
                     Err(_) => toast_ui(&ui, 2, rcgui_i18n::t("读取远程目录超时")),
                 }
+                // 右键上传的选择器是独立窗口，状态得再推一份过去；
+                // 本机「上传到…」面板不是这个窗口，推了也无害。
+                push_picker_state(&ui);
             });
             false
         }
@@ -8156,7 +8226,7 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
             // 走了「0 字节 × teldrive」豁免重传的文件数：要在汇总提示里注明
             let mut checksum_skips = 0usize;
             let mut failed: Vec<String> = Vec::new();
-            let _ = ui.upgrade_in_event_loop(|ui| ui.global::<LocalG>().set_busy(true));
+            let _busy = FilesBusyGuard::new(&ui, FilesBusy::Local);
             for (name, is_dir) in &items {
                 let src = Path::new(&cur).join(name);
                 let cand = if *is_dir {
@@ -8211,10 +8281,10 @@ async fn handle_cmd_inner(ctx: &Arc<Ctx>, ui: &Weak<MainWindow>, cmd: Cmd) -> bo
                     Err(e) => failed.push(format!("{name}: {e}")),
                 }
             }
+            drop(_busy);
             let _ = ui.upgrade_in_event_loop(|ui| {
                 let g = ui.global::<LocalG>();
                 let n = g.get_entries().row_count();
-                g.set_busy(false);
                 // 上传完成退出多选并清空勾选（与远程侧批量删除后的处理一致）
                 g.set_multi(false);
                 g.set_checked(ModelRc::from(Rc::new(VecModel::from(vec![false; n]))));
@@ -11754,33 +11824,9 @@ fn wire_callbacks(
             let _ = tx.send(Cmd::LocalUploadTo { dest });
         }
     });
-    // ---- 资源管理器右键上传：确认 / 取消 ----
-    // 确认时把对话框里选中的远程一起带走：FilesUpload 是执行时再读当前远程，
-    // 对话框开着的那段时间远程可能被切换，目标必须以确认瞬间为准。
-    ui.on_ext_upload_confirm({
-        let tx = tx.clone();
-        let ui = ui.as_weak();
-        move || {
-            let Some(ui) = ui.upgrade() else { return };
-            let g = ui.global::<LocalG>();
-            let dest = g.get_up_path().to_string();
-            let idx = g.get_up_remote_idx().max(0) as usize;
-            let remote = ui
-                .global::<LocalG>()
-                .get_up_remotes()
-                .row_data(idx)
-                .unwrap_or_default()
-                .to_string();
-            let _ = tx.send(Cmd::ShellUploadTo { remote, dest });
-        }
-    });
-    ui.on_ext_upload_cancel({
-        let tx = tx.clone();
-        move || {
-            // 取消 = 会话作废，暂存的路径全部清掉，不留残余
-            let _ = tx.send(Cmd::ShellUploadCancel);
-        }
-    });
+    // ---- 资源管理器右键上传 ----
+    // 确认 / 取消的接线在选择器窗口自己的 init_upload_picker 里：那个窗口是独立
+    // 组件树，回调不属于主窗口。
     // ---- 资源管理器集成（设置页） ----
     ui.on_shell_menu_register({
         let tx = tx.clone();
@@ -12699,19 +12745,34 @@ fn show_main_window(ui: &MainWindow) {
 /// 拿 HWND 把窗口恢复并拉到前台。窗口还没建出来时返回 false（调用方稍后重试）。
 #[cfg(windows)]
 fn bring_to_front(ui: &MainWindow) -> bool {
+    focus_window(&ui.window())
+}
+
+#[cfg(not(windows))]
+fn bring_to_front(_ui: &MainWindow) -> bool {
+    true
+}
+
+/// 取窗口的 HWND。任意 Slint 窗口都适用（`WinitWindowAccessor` 是针对 `slint::Window` 实现的），
+/// 原生窗口还没建出来时返回 None。
+#[cfg(windows)]
+fn hwnd_of(w: &slint::Window) -> Option<isize> {
     use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use slint::winit_030::WinitWindowAccessor;
     // Window::window_handle 需要经 with_winit_window 访问
-    let hwnd: Option<isize> = ui
-        .window()
-        .with_winit_window(|w| {
-            w.window_handle().ok().and_then(|h| match h.as_raw() {
-                RawWindowHandle::Win32(h) => Some(h.hwnd.get() as isize),
-                _ => None,
-            })
+    w.with_winit_window(|win| {
+        win.window_handle().ok().and_then(|h| match h.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get() as isize),
+            _ => None,
         })
-        .flatten();
-    let Some(v) = hwnd else {
+    })
+    .flatten()
+}
+
+/// 把窗口恢复并拉到前台。窗口还没建出来时返回 false（调用方稍后重试）。
+#[cfg(windows)]
+fn focus_window(w: &slint::Window) -> bool {
+    let Some(v) = hwnd_of(w) else {
         return false;
     };
     let h = windows::Win32::Foundation::HWND(v as *mut ::core::ffi::c_void);
@@ -12726,8 +12787,250 @@ fn bring_to_front(ui: &MainWindow) -> bool {
 }
 
 #[cfg(not(windows))]
-fn bring_to_front(_ui: &MainWindow) -> bool {
+fn focus_window(_w: &slint::Window) -> bool {
     true
+}
+
+// ---------------- 右键上传的目标选择窗口 ----------------
+
+/// 选择器的逻辑尺寸，与 main.slint 里 UploadPickerWindow 的 preferred 尺寸一致。
+/// 只用于判断窗口会不会超出屏幕，改布局时要一起改。
+const PICKER_W: f32 = 460.0;
+const PICKER_H: f32 = 470.0;
+
+thread_local! {
+    /// 右键上传的目标选择窗口。
+    ///
+    /// 做成独立窗口而不是主窗口里的弹窗：隐藏到托盘时主窗口的原生窗口会被销毁
+    /// （见 init_destroy_on_hide），`PopupWindow` 没有宿主窗口可以依附。
+    /// Slint 窗口只能在界面线程创建，所以由界面线程的 thread_local 持有。
+    static UPLOAD_PICKER: std::cell::RefCell<Option<UploadPickerWindow>> =
+        std::cell::RefCell::new(None);
+
+    /// 选择器的原生窗口刚建出来时补一次置前，和 BRING_FRONT_TIMER 同一个套路。
+    static PICKER_FRONT_TIMER: slint::Timer = slint::Timer::default();
+}
+
+fn with_upload_picker<R>(f: impl FnOnce(&UploadPickerWindow) -> R) -> Option<R> {
+    UPLOAD_PICKER.with(|slot| slot.borrow().as_ref().map(f))
+}
+
+/// 把主窗口 LocalG 里的上传会话状态推给选择器窗口。
+///
+/// 会话状态只有一份真源：主窗口的 LocalG.up-*（LocalUploadToList 读它写它，
+/// 本机「上传到…」面板也共用同一组属性）。选择器只是这份状态的显示端。
+fn push_picker_state(ui: &MainWindow) {
+    let g = ui.global::<LocalG>();
+    let count = g.get_up_count();
+    let remotes = g.get_up_remotes();
+    let idx = g.get_up_remote_idx();
+    let busy = g.get_up_busy();
+    let dirs = g.get_up_dirs();
+    let path = g.get_up_path();
+    let _ = with_upload_picker(|p| {
+        p.set_up_count(count);
+        p.set_up_remotes(remotes);
+        p.set_up_remote_idx(idx);
+        p.set_up_busy(busy);
+        p.set_up_dirs(dirs);
+        p.set_up_path(path);
+    });
+}
+
+fn hide_upload_picker() {
+    let _ = with_upload_picker(|p| {
+        let _ = p.hide();
+    });
+}
+
+/// 鼠标当前的物理像素坐标。Slint 的 set_position 收物理坐标，不必再按 DPI 换算。
+#[cfg(windows)]
+fn cursor_physical() -> Option<(i32, i32)> {
+    let mut p = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p).ok()? };
+    Some((p.x, p.y))
+}
+
+#[cfg(not(windows))]
+fn cursor_physical() -> Option<(i32, i32)> {
+    None
+}
+
+/// 把窗口左上角摆到鼠标处，并夹在虚拟桌面范围内，别让窗口一半落在屏幕外。
+///
+/// 窗口还没显示就设位置是有效的：winit 后端先把位置存进窗口属性，
+/// 真正建窗口时用它（slint 的 WinitWindowAdapter::ensure_window 会克隆这份属性）。
+#[cfg(windows)]
+fn move_picker_to_cursor(w: &slint::Window) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    let Some((cx, cy)) = cursor_physical() else {
+        return;
+    };
+    // 还没显示时 scale_factor 是估计值，够用来判断出界
+    let sf = w.scale_factor().max(1.0);
+    let ww = (PICKER_W * sf).ceil() as i32;
+    let wh = (PICKER_H * sf).ceil() as i32;
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+    // 先贴右/下边再兜左下界：窗口比屏幕还大时以屏幕左上为准
+    let x = if vw > 0 { cx.min(vx + vw - ww).max(vx) } else { cx };
+    let y = if vh > 0 { cy.min(vy + vh - wh).max(vy) } else { cy };
+    w.set_position(slint::PhysicalPosition::new(x, y));
+}
+
+#[cfg(not(windows))]
+fn move_picker_to_cursor(_w: &slint::Window) {}
+
+/// 把主窗口的主题（明暗 + 强调色）同步给选择器。ThemeG 是每个组件树各一份的。
+fn sync_picker_theme(ui: &MainWindow) {
+    let src = ui.global::<ThemeG>();
+    let dark = src.get_dark();
+    let accent = src.get_accent_idx();
+    let _ = with_upload_picker(|p| {
+        p.global::<ThemeG>().set_dark(dark);
+        p.global::<ThemeG>().set_accent_idx(accent);
+    });
+}
+
+/// 打开目标选择器：状态推过去、摆在鼠标处、显示。主窗口不显示也不移动。
+fn open_upload_picker(ui: &MainWindow) {
+    sync_picker_theme(ui);
+    push_picker_state(ui);
+    let _ = with_upload_picker(|p| {
+        move_picker_to_cursor(&p.window());
+        let _ = p.show();
+        // show() 只是发出请求，原生窗口要等事件循环处理后才存在，当帧取 HWND 是 None
+        let weak = p.as_weak();
+        PICKER_FRONT_TIMER.with(|timer| {
+            timer.start(
+                slint::TimerMode::SingleShot,
+                std::time::Duration::from_millis(120),
+                move || {
+                    if let Some(p) = weak.upgrade() {
+                        let _ = focus_window(&p.window());
+                    }
+                },
+            );
+        });
+    });
+}
+
+/// 创建选择器窗口并接好它自己的回调。必须在界面线程调用（main 在事件循环开始前调用）。
+fn init_upload_picker(ui: &MainWindow, tx: mpsc::UnboundedSender<Cmd>) {
+    let picker = match UploadPickerWindow::new() {
+        Ok(p) => p,
+        Err(e) => {
+            logging::event("error", "shell", &format!("上传目标选择窗口创建失败：{e}"));
+            return;
+        }
+    };
+    {
+        let src = ui.global::<ThemeG>();
+        let dark = src.get_dark();
+        let accent = src.get_accent_idx();
+        picker.global::<ThemeG>().set_dark(dark);
+        picker.global::<ThemeG>().set_accent_idx(accent);
+    }
+
+    // 浏览远程目录：先推进 seq 再发命令，迟到的结果按 seq 丢弃
+    // （与主窗口的 up_go 同一套语义，见 Cmd::LocalUploadToList）
+    let go = {
+        let tx = tx.clone();
+        let ui = ui.as_weak();
+        move |path: String| {
+            let Some(ui) = ui.upgrade() else { return };
+            let g = ui.global::<LocalG>();
+            g.set_up_busy(true);
+            g.set_up_seq(g.get_up_seq() + 1);
+            let seq = g.get_up_seq();
+            // 先把「加载中」推过去，别等命令回程
+            push_picker_state(&ui);
+            let _ = tx.send(Cmd::LocalUploadToList { path, seq });
+        }
+    };
+
+    picker.on_pick_remote({
+        let go = go.clone();
+        let ui = ui.as_weak();
+        move |idx| {
+            // 选择框改的是会话远程，清单要从新远程的根开始重列
+            if let Some(ui) = ui.upgrade() {
+                ui.global::<LocalG>().set_up_remote_idx(idx.max(0));
+            }
+            go(String::new());
+        }
+    });
+    picker.on_enter_dir({
+        let go = go.clone();
+        let ui = ui.as_weak();
+        move |name| {
+            let path = ui
+                .upgrade()
+                .map(|ui| join_path(&ui.global::<LocalG>().get_up_path(), &name))
+                .unwrap_or_default();
+            go(path);
+        }
+    });
+    picker.on_go_up({
+        let go = go.clone();
+        let ui = ui.as_weak();
+        move || {
+            let path = ui
+                .upgrade()
+                .map(|ui| parent_path(&ui.global::<LocalG>().get_up_path()))
+                .unwrap_or_default();
+            go(path);
+        }
+    });
+    picker.on_go_root({
+        let go = go.clone();
+        move || go(String::new())
+    });
+    // 确认时把选择框里的远程一起带走：FilesUpload 是执行时再读当前远程，
+    // 对话框开着的那段时间远程可能被切换，目标必须以确认瞬间为准。
+    picker.on_confirm_pick({
+        let tx = tx.clone();
+        let ui = ui.as_weak();
+        move || {
+            let Some(ui) = ui.upgrade() else { return };
+            let g = ui.global::<LocalG>();
+            let dest = g.get_up_path().to_string();
+            let idx = g.get_up_remote_idx().max(0) as usize;
+            let remote = g
+                .get_up_remotes()
+                .row_data(idx)
+                .unwrap_or_default()
+                .to_string();
+            hide_upload_picker();
+            let _ = tx.send(Cmd::ShellUploadTo { remote, dest });
+        }
+    });
+    picker.on_cancel_pick({
+        let tx = tx.clone();
+        move || {
+            // 取消 = 会话作废，暂存的路径全部清掉，不留残余
+            hide_upload_picker();
+            let _ = tx.send(Cmd::ShellUploadCancel);
+        }
+    });
+    picker.on_minimize_window(|| {
+        let _ = with_upload_picker(|p| p.window().set_minimized(true));
+    });
+    // 点标题栏关闭按钮等于取消：这个窗口只为一个上传会话服务
+    {
+        let tx_c = tx.clone();
+        picker.window().on_close_requested(move || {
+            let _ = tx_c.send(Cmd::ShellUploadCancel);
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+
+    UPLOAD_PICKER.with(|slot| *slot.borrow_mut() = Some(picker));
 }
 
 /// 取当前主题的强调色（RGB），用于生成图标。

@@ -402,8 +402,8 @@ export global LocalG {
     in-out property <int> op-idx: -1;
     in-out property <string> op-name: "";
     // ---------------- 资源管理器右键上传（shell 集成） ----------------
-    /// 对话框处于「外部路径」模式：待上传项来自资源管理器右键（不在本机列表里），
-    /// 确认走 ext-upload-confirm，远程由选择框决定，不跟随文件页选中。
+    /// 处于「外部路径」模式：待上传项来自资源管理器右键（不在本机列表里），
+    /// 远程由选择框决定，不跟随文件页选中。确认的接线在 Rust 侧的选择器窗口里。
     in-out property <bool> up-external: false;
     /// 外部上传会话可选的远程（打开会话时从 RemotesG 拷贝——文件页可能还没打开过）。
     in-out property <[string]> up-remotes: [];
@@ -2372,7 +2372,7 @@ component FilesView inherits Rectangle {
                         pointer-event(e) => {
                             if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
                                 root.menu-ax = Math.max(0px, Math.min(self.absolute-position.x + self.mouse-x - root.absolute-position.x, root.width - 200px));
-                                root.menu-ay = Math.min(self.absolute-position.y + self.mouse-y - root.absolute-position.y, 150px);
+                                root.menu-ay = Math.max(0px, Math.min(self.absolute-position.y + self.mouse-y - root.absolute-position.y, root.height - 140px));
                                 bmp.show();
                             }
                         }
@@ -2542,7 +2542,7 @@ component FilesView inherits Rectangle {
                         pointer-event(e) => {
                             if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
                                 root.menu-ax = Math.max(0px, Math.min(self.absolute-position.x + self.mouse-x - root.absolute-position.x, root.width - 200px));
-                                root.menu-ay = Math.min(self.absolute-position.y + self.mouse-y - root.absolute-position.y, 150px);
+                                root.menu-ay = Math.max(0px, Math.min(self.absolute-position.y + self.mouse-y - root.absolute-position.y, root.height - 140px));
                                 root.sub-open = false;
                                 root.sub-left = (root.menu-ax + 190px + 168px) > root.width;
                                 bmp.show();
@@ -7483,34 +7483,58 @@ export component MainWindow inherits Window {
         }
     }
 
-    // ---------------- 资源管理器右键上传（shell 集成） ----------------
-    // 待上传项来自 Explorer 的右键选择（不在本机列表里），确认回调读 Rust 侧暂存的路径会话。
-    // 放在根层级是因为打开时机在 Rust 侧（收到 IPC 请求时），而 PopupWindow 只能由
-    // Rust 可达的 public function 打开。目录浏览复用 LocalG 的 up-* 状态；远程由选择框给出。
-    public function open-ext-upload() {
-        extup.show();
-    }
-    callback ext-upload-confirm();
-    callback ext-upload-cancel();
+}
 
-    extup := PopupWindow {
-        width: 460px;
-        height: Math.min(extupcard.preferred-height, root.height - 90px);
-        // Slint 会用内容 preferred 尺寸覆盖弹窗的 x/宽：固定靠左上，按钮永远在可视区内。
-        x: 24px;
-        y: 56px;
-        close-policy: PopupClosePolicy.close-on-click-outside;
-        extupcard := Rectangle {
-            width: 460px;
+// ---------------- 资源管理器右键上传：目标选择窗口 ----------------
+// 用独立窗口而不是 PopupWindow：托盘模式下主窗口的原生窗口已被销毁，
+// 此时 PopupWindow 没有可依附的父窗口，也无法跟随鼠标定位。
+// 状态由 Rust 侧（主窗口的 LocalG）持有后推入本组件的同名属性，
+// 本组件只负责显示，并把用户操作转成回调交回 Rust。
+export component UploadPickerWindow inherits Window {
+    in property <string> window-label: "上传到远程";
+    title: root.window-label;
+    no-frame: true;
+    // 关闭时原生窗口会被销毁（SLINT_DESTROY_WINDOW_ON_HIDE=1），
+    // 再次 show() 时 winit 属性里保存的位置会重新生效，所以每次显示前重设坐标即可。
+    preferred-width: 460px;
+    preferred-height: 470px;
+    min-width: 460px;
+    min-height: 380px;
+    background: ThemeG.bg;
+
+    // 与主窗口 LocalG 的同名属性一一对应，由 Rust 侧同步
+    in-out property <int> up-count: 0;
+    in-out property <[string]> up-remotes: [];
+    in-out property <int> up-remote-idx: 0;
+    in-out property <bool> up-busy: false;
+    in-out property <[MoveDir]> up-dirs: [];
+    in-out property <string> up-path: "";
+
+    callback pick-remote(int);
+    callback enter-dir(string);
+    callback go-up();
+    callback go-root();
+    callback confirm-pick();
+    callback cancel-pick();
+    callback minimize-window();
+
+    VerticalLayout {
+        TitleBar {
+            window-label: root.window-label;
+            is-maximized: false;
+            minimize => { root.minimize-window(); }
+            // 固定尺寸的对话框没有最大化语义，按钮点了不做事
+            toggle-maximize => { }
+            close-window => { root.cancel-pick(); }
+        }
+        Rectangle {
+            vertical-stretch: 1;
             background: ThemeG.panel;
-            border-radius: ThemeG.radius;
-            border-width: 1px;
-            border-color: ThemeG.border;
             VerticalLayout {
                 padding: 14px;
                 spacing: 10px;
                 Text {
-                    text: @tr("把 {} 项上传到远程：", LocalG.up-count);
+                    text: @tr("把 {} 项上传到远程：", root.up-count);
                     font-size: 13px;
                     color: ThemeG.text;
                     overflow: elide;
@@ -7521,19 +7545,21 @@ export component MainWindow inherits Window {
                     FieldLabel { text: @tr("远程"); width: 60px; vertical-alignment: center; }
                     ComboBox {
                         accessible-label: @tr("上传目标远程");
-                        enabled: !LocalG.up-busy;
+                        enabled: !root.up-busy;
                         width: 300px;
-                        model: LocalG.up-remotes;
-                        current-index <=> LocalG.up-remote-idx;
-                        // 换了远程就从它的根重新列出子目录
-                        selected(t) => { root.local-upload-to-root(); }
+                        model: root.up-remotes;
+                        current-index <=> root.up-remote-idx;
+                        // 换了远程就从它的根重新列出子目录。
+                        // 用回调给的索引而不是 root.up-remote-idx：后者要等这一帧的
+                        // 双向绑定结算才更新，当场读会拿到上一个远程。
+                        selected(t) => { root.pick-remote(t); }
                     }
                 }
                 HorizontalLayout {
                     spacing: 8px;
                     height: 30px;
-                    PillBtn { label: @tr("↑ 上级"); compact: true; disabled: LocalG.up-busy; clicked => { root.local-upload-to-up(); } }
-                    PillBtn { label: @tr("根目录"); compact: true; disabled: LocalG.up-busy; clicked => { root.local-upload-to-root(); } }
+                    PillBtn { label: @tr("↑ 上级"); compact: true; disabled: root.up-busy; clicked => { root.go-up(); } }
+                    PillBtn { label: @tr("根目录"); compact: true; disabled: root.up-busy; clicked => { root.go-root(); } }
                     Rectangle { horizontal-stretch: 1; }
                 }
                 Rectangle {
@@ -7547,7 +7573,7 @@ export component MainWindow inherits Window {
                         x: 8px;
                         width: parent.width - 16px;
                         height: parent.height;
-                        text: "/" + LocalG.up-path;
+                        text: "/" + root.up-path;
                         font-size: 12px;
                         color: ThemeG.text-dim;
                         vertical-alignment: center;
@@ -7562,27 +7588,27 @@ export component MainWindow inherits Window {
                     border-width: 1px;
                     border-color: ThemeG.border;
                     VerticalLayout {
-                        if LocalG.up-remotes.length == 0 : Text {
+                        if root.up-remotes.length == 0 : Text {
                             text: @tr("没有可用的远程：未连接或没有配置任何远程");
                             font-size: 12px;
                             color: ThemeG.text-dim;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
-                        if LocalG.up-remotes.length > 0 && LocalG.up-dirs.length == 0 : Text {
-                            text: LocalG.up-busy ? @tr("加载中…") : @tr("（没有子文件夹）");
+                        if root.up-remotes.length > 0 && root.up-dirs.length == 0 : Text {
+                            text: root.up-busy ? @tr("加载中…") : @tr("（没有子文件夹）");
                             font-size: 12px;
                             color: ThemeG.text-dim;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
-                        if LocalG.up-remotes.length > 0 : ListView {
-                            for d[i] in LocalG.up-dirs : Rectangle {
+                        if root.up-remotes.length > 0 : ListView {
+                            for d[i] in root.up-dirs : Rectangle {
                                 height: 30px;
-                                background: extupta.has-hover ? ThemeG.hover : transparent;
-                                extupta := TouchArea {
+                                background: dirta.has-hover ? ThemeG.hover : transparent;
+                                dirta := TouchArea {
                                     mouse-cursor: pointer;
-                                    clicked => { root.local-upload-to-enter(d.name); }
+                                    clicked => { root.enter-dir(d.name); }
                                 }
                                 HorizontalLayout {
                                     padding-left: 10px;
@@ -7605,12 +7631,12 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     spacing: 8px;
                     Rectangle { horizontal-stretch: 1; }
-                    PillBtn { label: @tr("取消"); clicked => { extup.close(); root.ext-upload-cancel(); } }
+                    PillBtn { label: @tr("取消"); clicked => { root.cancel-pick(); } }
                     PillBtn {
                         label: @tr("上传到此处");
                         primary: true;
-                        disabled: LocalG.up-remotes.length == 0 || LocalG.up-busy;
-                        clicked => { extup.close(); root.ext-upload-confirm(); }
+                        disabled: root.up-remotes.length == 0 || root.up-busy;
+                        clicked => { root.confirm-pick(); }
                     }
                 }
             }
