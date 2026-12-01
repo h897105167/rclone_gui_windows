@@ -29,25 +29,28 @@ fn decode_listing(mut reply: Value) -> RcResult<Vec<ListEntry>> {
 /// 「自用下载流量不足，请购买自用下载流量或套餐」整段丢失：用户只看到
 /// 「HTTP 500」，既不知道原因，也没法把这句话发给别人排查。
 ///
-/// 取值顺序 `error` → `message` → `msg` → 原始正文（压缩空白后截断）。
-/// 正文不是 JSON 时（Go 的 `404 page not found`）原样返回，同样比吞掉有用。
-/// 返回空串表示正文确实什么都没有，由调用方补 `HTTP {code}`。
+/// JSON 正文按 `error` → `message` → `msg` 取第一个非空字段，截断到 600 字。
+/// 不是 JSON 时保留原文并压掉换行（Go 的 `404 page not found`），比吞掉有用。
+/// 返回空串表示对面没写原因（空正文，或 JSON 里一个说明字段都没有），
+/// 由调用方补 `HTTP {code}`。
 fn decode_error_body(text: &str) -> String {
     /// 截断长度：够看清原因，又不至于把一整页 HTML 错误页塞进历史面板。
     const MAX_CHARS: usize = 600;
 
-    let from_json = serde_json::from_str::<Value>(text).ok().and_then(|v| {
-        ["error", "message", "msg"]
+    // 先看正文是不是 JSON：是 JSON 却没有任何一个说明字段时，
+    // 说明对面根本没人写下原因（如 {"data":null}），原样贴出去只是噪音，
+    // 交给调用方补 HTTP 状态码更有用。只有「不是 JSON」才整段保留。
+    let detail = match serde_json::from_str::<Value>(text) {
+        Ok(v) => ["error", "message", "msg"]
             .iter()
             .filter_map(|k| v.get(k).and_then(|x| x.as_str()))
             .map(str::trim)
             .find(|s| !s.is_empty())
-            .map(str::to_string)
-    });
-    let detail = from_json.unwrap_or_else(|| {
-        // 非 JSON：把换行压成空格，避免一行错误撑成几百行历史。
-        text.split_whitespace().collect::<Vec<_>>().join(" ")
-    });
+            .unwrap_or("")
+            .to_string(),
+        // 非 JSON（Go 的 404 页、反代的 HTML）：压掉换行，避免一条错误撑成几百行历史。
+        Err(_) => text.split_whitespace().collect::<Vec<_>>().join(" "),
+    };
     detail.chars().take(MAX_CHARS).collect()
 }
 
